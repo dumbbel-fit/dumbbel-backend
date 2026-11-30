@@ -333,12 +333,14 @@ def denied_members(range: Literal["today", "week", "month", "30d"] = "week", kin
 
 @router.get("/gyms/{gymId}/checkins/stats", response_model=CheckinStatsOut,
             summary="Check-in stats: totals, unique members, by result, by hour, by day, peak hour",
-            description="`range`: today · week (Mon→today) · month (1st→today). `by_day` has one entry per day in the range.")
-def stats(range: Literal["today", "week", "month"] = "today", ctx: GymCtx = Depends(gym_ctx),
+            description="`range`: today · week (Mon→today) · 7d (the last 7 days, today included) · month (1st→today). "
+                        "`by_day` has one entry per day in the range.")
+def stats(range: Literal["today", "week", "7d", "month"] = "today", ctx: GymCtx = Depends(gym_ctx),
           db: Session = Depends(get_db)):
     gym = ctx.gym
     today = today_in(gym.timezone)
-    start = {"today": today, "week": today - timedelta(days=today.weekday()), "month": today.replace(day=1)}[range]
+    start = {"today": today, "week": today - timedelta(days=today.weekday()), "7d": today - timedelta(days=6),
+             "month": today.replace(day=1)}[range]
     rows = db.execute(select(Checkin.at, Checkin.local_date, Checkin.member_id, Checkin.result).where(
         Checkin.gym_id == gym.id, Checkin.local_date >= start, Checkin.local_date <= today)).all()
     ok = [r for r in rows if r.result == "success"]

@@ -3,7 +3,8 @@
 Five parts, each 0–100 (None when there isn't enough data yet; the overall score then uses the parts that exist):
   retention    25  members with a plan 30 days ago who still have one today
   renewal      25  plans that ended 15–44 days ago and were followed by another plan (14 days' grace to renew)
-  attendance   20  members with a plan for the last 4 weeks who came in at least 3 of those 4 weeks (target 70 %)
+  attendance   20  members with a plan for the last 4 weeks who came in at least 3 of those 4 weeks (target 70 %);
+               only scored once check-ins have been recorded for the whole 4 weeks
   collection   15  money collected against plans started in the last 60 days (price vs paid + credit used)
   acquisition  15  new members in the last 30 days against the active base (target 10 % a month)
 Imported members / plans / payments are left out of acquisition and collection (they are history, not activity).
@@ -81,8 +82,13 @@ def score_parts(db: Session, gym, td: date | None = None) -> dict:
     tracked = _one(db, "SELECT COUNT(*) FROM checkins WHERE gym_id = :g AND result = 'success' AND local_date BETWEEN :a AND :b", g=g, a=s28, b=td)
     regular = sum(1 for m in elig if weeks.get(m, 0) >= 3)
     rate = _pct(regular, len(elig))
+    # "came in 3 of the last 4 weeks" only means something once check-ins have been recorded for all 4 weeks; a gym
+    # that started scanning QR last week would otherwise score 0 here although members are coming in
+    first_day = db.execute(text("SELECT MIN(local_date) FROM checkins WHERE gym_id = :g AND result = 'success'"), {"g": g}).scalar()
+    full = first_day is not None and first_day <= s28
     out["attendance"] = {"rate_pct": rate, "of": len(elig), "regular": regular, "checkins_28d": tracked,
-                         "score": min(100.0, round(rate / 0.7, 1)) if rate is not None and len(elig) >= MIN["attendance"] and tracked >= 10 else None}
+                         "tracking_since": first_day.isoformat() if first_day else None,
+                         "score": min(100.0, round(rate / 0.7, 1)) if rate is not None and full and len(elig) >= MIN["attendance"] and tracked >= 10 else None}
 
     # collection: plans started in the last 60 days, price vs paid (+ credit used), each capped at its price
     row = db.execute(text("""SELECT COUNT(*) n, COALESCE(SUM(m.price_paise), 0) billed,
