@@ -4,6 +4,7 @@ All money in paise. Days are IST (Asia/Kolkata)."""
 import csv
 import io
 import json
+import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
@@ -22,6 +23,7 @@ from app.services import ai, storage, testgyms
 from app.services.cache import cache
 from app.utils import clamp_limit, decode_cursor, encode_cursor, iso, utcnow
 
+log = logging.getLogger("dumbbel.exec")
 router = APIRouter(prefix="/internal", tags=["Executive console"], route_class=DocRoute, responses=ERRORS)
 IST = timezone(timedelta(hours=5, minutes=30))
 RANGES = {"7d": 7, "30d": 30, "90d": 90, "365d": 365}
@@ -247,6 +249,27 @@ def _health(r: dict, w: dict) -> tuple[int, list[str]]:
     return max(0, min(100, score)), flags
 
 
+SETUP_FLAGS = ("No members yet", "Low app adoption", "No UPI ID", "No active plans")
+
+
+def _early_warning(db: Session) -> dict:
+    """Early-warning assessment per approved gym (test gyms included), cached. Never breaks the gym table: on any
+    error the old rule-based health is used instead."""
+    from app.routers.insights import cached
+    from app.services import early_warning as ew
+    try:
+        return {g["gym_id"]: g for g in cached("gh:allx", False, lambda: ew.assess_all(db))["gyms"]}
+    except Exception:  # noqa: BLE001
+        log.exception("early warning failed; falling back to rule-based health")
+        return {}
+
+
+def at_risk(r: dict) -> bool:
+    if r["status"] != "active":
+        return False
+    return r["risk_level"] in ("at_risk", "critical") if r.get("risk_level") else r["health"] < 60
+
+
 def gym_rows(db: Session, rng: str, status: str | None = None, q: str | None = None, include_test: bool = False) -> list[dict]:
     """One row per gym. Test gyms are left out unless `include_test` (then each row says `is_test`)."""
     w = _window(rng)
@@ -266,8 +289,14 @@ def gym_rows(db: Session, rng: str, status: str | None = None, q: str | None = N
     if extra:
         sql += " WHERE " + " AND ".join(extra)
     out = []
+    early = _early_warning(db)
     for r in rows(db, sql, all_gyms=True, **P):  # per-gym subqueries: test gyms are filtered by the WHERE above
         score, flags = _health(r, w)
+        a = early.get(r["id"]) if r["status"] == "active" else None
+        if a:  # performance from the early warning, setup gaps from the checklist rules
+            score = a["health"]
+            flags = [x["title"] for x in a["signals"]] + [f for f in flags if f.startswith(SETUP_FLAGS)]
+        r["risk_level"], r["risk_signals"] = (a["level"], len(a["signals"])) if a else (None, 0)
         r.update(health=score, flags=flags, is_test=bool(r["is_test"]),
                  app_adoption_pct=round(r["on_app"] / r["members"] * 100, 1) if r["members"] else 0,
                  checkins_change_pct=delta(r["checkins"], r["checkins_prev"]), gmv_change_pct=delta(r["gmv"], r["gmv_prev"]),
@@ -318,7 +347,7 @@ def analytics_gyms(rng: Range = Query("30d", alias="range"), sort: Literal["gmv"
            "collected_today": S("collected_today"), "collected_month": S("collected_month"), "collected_all": S("collected_all"),
            "dues_paise": S("dues_paise"), "sold": S("sold"), "plan_denied": S("plan_denied"),
            "plan_denied_today": S("plan_denied_today"), "whatsapp_connected": sum(1 for r in data if r["whatsapp"] == "connected"),
-           "at_risk": sum(1 for r in data if r["status"] == "active" and r["health"] < 60)}
+           "at_risk": sum(1 for r in data if at_risk(r))}
     tabs = {"live": sum(1 for r in every if not r["is_test"]), "test": sum(1 for r in every if r["is_test"]), "all": len(every)}
     return {"items": page, "test_counts": tabs, "next_cursor": encode_cursor({"o": off + lim}) if off + lim < len(data) else None, "totals": tot}
 
@@ -393,7 +422,7 @@ def analytics_cities(rng: Range = Query("30d", alias="range"), admin: User = Dep
 def attention(admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
     data = gym_rows(db, "30d")
     pending = sorted([r for r in data if r["status"] == "pending"], key=lambda r: r["created_at"] or "")
-    risk = sorted([r for r in data if r["status"] == "active" and r["health"] < 60], key=lambda r: r["health"])
+    risk = sorted([r for r in data if at_risk(r)], key=lambda r: r["health"])
     upi = rows(db, """SELECT g.id, g.name, COUNT(*) n, MIN(r.claimed_at) oldest FROM upi_payment_requests r JOIN gyms g ON g.id=r.gym_id
                       WHERE r.status='claimed' GROUP BY g.id, g.name ORDER BY n DESC LIMIT 10""")
     for r in upi:
@@ -402,7 +431,7 @@ def attention(admin: User = Depends(platform_admin), db: Session = Depends(get_d
                            WHERE gm.claim_disputed_at IS NOT NULL ORDER BY gm.claim_disputed_at DESC LIMIT 10""")
     for r in disputes:
         r["at"] = iso(r["at"].replace(tzinfo=timezone.utc))
-    keep = ("id", "name", "city", "status", "created_at", "health", "flags", "members", "checkins")
+    keep = ("id", "name", "city", "status", "created_at", "health", "risk_level", "flags", "members", "checkins")
     dels = rows(db, """SELECT id, gym_id, gym_name, city, requester_name, created_at FROM gym_deletion_requests
                        WHERE status='pending' ORDER BY created_at LIMIT 20""")
     for r in dels:
