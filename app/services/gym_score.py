@@ -84,7 +84,8 @@ def score_parts(db: Session, gym, td: date | None = None) -> dict:
     rate = _pct(regular, len(elig))
     # "came in 3 of the last 4 weeks" only means something once check-ins have been recorded for all 4 weeks; a gym
     # that started scanning QR last week would otherwise score 0 here although members are coming in
-    first_day = db.execute(text("SELECT MIN(local_date) FROM checkins WHERE gym_id = :g AND result = 'success'"), {"g": g}).scalar()
+    first_day = db.execute(text("SELECT local_date FROM checkins WHERE gym_id = :g AND result = 'success' ORDER BY local_date LIMIT 1"),
+                           {"g": g}).scalar()
     full = first_day is not None and first_day <= s28
     out["attendance"] = {"rate_pct": rate, "of": len(elig), "regular": regular, "checkins_28d": tracked,
                          "tracking_since": first_day.isoformat() if first_day else None,

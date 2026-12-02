@@ -80,7 +80,7 @@ def ckey(key: str) -> str:
         return f"{key}:{testgyms.cache_tag(sdb)}"
 
 
-def cached(key: str, refresh: bool, build):
+def cached(key: str, refresh: bool, build, ttl: int | None = None):
     key = ckey(key)
     if not refresh:
         hit = cache.get(key)
@@ -88,7 +88,7 @@ def cached(key: str, refresh: bool, build):
             return json.loads(hit)
     out = build()
     out["generated_at"] = iso(utcnow())
-    cache.set(key, json.dumps(out, default=str), ex=TTL)
+    cache.set(key, json.dumps(out, default=str), ex=ttl or TTL)
     return out
 
 
@@ -157,8 +157,12 @@ def build_actions(db: Session) -> dict:
     gyms = gym_base(db, ("active", "pending"))
     members = by_gym(db, "SELECT gym_id, COUNT(*) n FROM gym_members WHERE status='active' GROUP BY gym_id")
     plans = by_gym(db, "SELECT gym_id, COUNT(*) n FROM plans WHERE active=1 GROUP BY gym_id")
-    ci = by_gym(db, """SELECT gym_id, MAX(at) last_at, SUM(local_date >= :d14) cur, SUM(local_date >= :d28 AND local_date < :d14) prev
-                       FROM checkins WHERE result='success' GROUP BY gym_id""", **P)
+    # last check-in (all time) and the last 4 weeks, as two index-only queries instead of one pass over every check-in
+    recent = by_gym(db, """SELECT gym_id, SUM(local_date >= :d14) cur, SUM(local_date < :d14) prev FROM checkins
+                           WHERE result='success' AND local_date >= :d28 GROUP BY gym_id""", **P)
+    ci = {gid: {"gym_id": gid, "last_at": r["last_at"], "cur": (recent.get(gid) or {}).get("cur", 0),
+                "prev": (recent.get(gid) or {}).get("prev", 0)}
+          for gid, r in by_gym(db, "SELECT gym_id, MAX(at) last_at FROM checkins WHERE result='success' GROUP BY gym_id").items()}
     pay = by_gym(db, """SELECT gym_id, MAX(paid_at) last_at, COALESCE(SUM(CASE WHEN paid_at >= :u30 THEN amount_paise ELSE 0 END),0) gmv30
                         FROM payments WHERE status='recorded' AND source<>'import' GROUP BY gym_id""", **P)
     exp = by_gym(db, f"""SELECT m.gym_id, COUNT(*) n, COALESCE(SUM({VALUE}),0) v FROM memberships m LEFT JOIN plans pl ON pl.id=m.plan_id
@@ -543,8 +547,13 @@ def build_adoption(db: Session) -> dict:
     plans = by_gym(db, "SELECT gym_id, COUNT(*) n FROM plans WHERE active=1 GROUP BY gym_id")
     mem = by_gym(db, """SELECT gm.gym_id, COUNT(*) n, SUM(gm.created_at >= :u30) new, SUM(u.first_login_at IS NOT NULL) on_app
                         FROM gym_members gm JOIN users u ON u.id=gm.user_id WHERE gm.status='active' GROUP BY gm.gym_id""", **P)
-    ci = by_gym(db, """SELECT gym_id, COUNT(*) n, SUM(local_date >= :d30) n30, SUM(method='self') self_n,
-                       SUM(method='self' AND local_date >= :d30) self30 FROM checkins WHERE result='success' GROUP BY gym_id""", **P)
+    # all-time and last-30-day counts as index-only queries (one pass over every check-in took 30 s+ at 3 lakh members)
+    self_all = by_gym(db, "SELECT gym_id, COUNT(*) n FROM checkins WHERE result='success' AND method='self' GROUP BY gym_id")
+    last30 = by_gym(db, """SELECT gym_id, COUNT(*) n30, SUM(method='self') self30 FROM checkins
+                           WHERE result='success' AND local_date >= :d30 GROUP BY gym_id""", **P)
+    ci = {gid: {"gym_id": gid, "n": r["n"], "n30": (last30.get(gid) or {}).get("n30", 0),
+                "self_n": (self_all.get(gid) or {}).get("n", 0), "self30": (last30.get(gid) or {}).get("self30", 0)}
+          for gid, r in by_gym(db, "SELECT gym_id, COUNT(*) n FROM checkins WHERE result='success' GROUP BY gym_id").items()}
     pay = by_gym(db, "SELECT gym_id, COUNT(*) n, SUM(paid_at >= :u30) n30 FROM payments WHERE status='recorded' AND source<>'import' GROUP BY gym_id", **P)
     upi_ids = by_gym(db, "SELECT gym_id, COUNT(*) n FROM gym_upi_accounts WHERE active=1 GROUP BY gym_id")
     upi_ok = by_gym(db, "SELECT gym_id, COUNT(*) n FROM upi_payment_requests WHERE status='verified' AND decided_at >= :u30 GROUP BY gym_id", **P)

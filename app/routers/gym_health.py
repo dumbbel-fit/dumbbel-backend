@@ -23,21 +23,29 @@ from app.services import early_warning as ew
 
 router = APIRouter(prefix="/internal", tags=["Executive console"], route_class=DocRoute, responses=ERRORS)
 Range = Literal["7d", "30d", "90d", "365d"]
+# The early warning is built on whole weeks, so a few minutes' delay changes nothing (Refresh rebuilds it at once);
+# the accuracy check only looks at the past.
+HEALTH_TTL = 600
+ACCURACY_TTL = 6 * 3600
 SELF_CHECKIN_MIN = 0.5  # desk time a self check-in saves, minutes (an estimate, said so in the response)
 
 
 @router.get("/gym-health", summary="Early warning for every live gym: risk level, what is getting worse, 4-week forecast")
 def gym_health(refresh: bool = False, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
-    def build():
-        out = ew.assess_all(db)
-        out["gyms"] = [g for g in out["gyms"] if not g["is_test"]]
-        return out
-    return cached("gh:all", refresh, build)
+    out = dict(all_assessments(db, refresh))
+    out["gyms"] = [g for g in out["gyms"] if not g["is_test"]]
+    return out
+
+
+def all_assessments(db: Session, refresh: bool = False) -> dict:
+    """Every approved gym's assessment (test gyms included, each says is_test). One cached copy serves this page and
+    the console's gym table."""
+    return cached("gh:allx", refresh, lambda: ew.assess_all(db), ttl=HEALTH_TTL)
 
 
 @router.get("/gym-health/accuracy", summary="How well the early warning did: scored 4, 8 and 12 weeks ago, compared with what happened")
 def gym_health_accuracy(refresh: bool = False, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
-    return cached("gh:acc", refresh, lambda: ew.backtest(db))
+    return cached("gh:acc", refresh, lambda: ew.backtest(db), ttl=ACCURACY_TTL)
 
 
 @router.get("/gym-health/{gymId}", summary="Early warning for one gym (test gyms included)")

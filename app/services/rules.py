@@ -12,6 +12,7 @@ from app.utils import local_date_of, today_in, tz
 LIVE = ("active", "expiring", "frozen", "suspended")
 # check-in refusals caused by the plan (not by a bad QR / location): what a gym wants to see
 PLAN_DENIALS = ("expired", "cancelled", "frozen", "suspended", "not_started")
+WHOLE_GYM_AT = 300  # load_states with more member ids than this reads the whole gym once instead of IN lists
 
 
 def freeze_covers(fr: MembershipFreeze, d: date) -> bool:
@@ -82,15 +83,40 @@ def load_states(db: Session, gym: Gym, member_ids: list[str] | None = None) -> d
     """Batch-compute membership status / dues for a gym (3 queries)."""
     today = today_in(gym.timezone)
     q = select(Membership).where(Membership.gym_id == gym.id)
+    # Many members (a whole members list): read the gym's rows once and keep the wanted ones in Python — the same
+    # result as long IN lists and 1000-id batches, several times faster for a big gym.
+    whole = member_ids is None or len(member_ids) > WHOLE_GYM_AT
+    wanted = None if member_ids is None else set(member_ids)
     if member_ids is not None:
         if not member_ids:
             return {}
-        q = q.where(Membership.member_id.in_(member_ids))
+        if not whole:
+            q = q.where(Membership.member_id.in_(member_ids))
     ms = db.scalars(q).all()
+    if whole and wanted is not None:
+        ms = sorted((m for m in ms if m.member_id in wanted), key=lambda m: (m.member_id, m.id))
     ms_ids = [m.id for m in ms]
     freezes = defaultdict(list)
     paid = {}
-    if ms_ids:
+    if ms_ids and whole:
+        keep = set(ms_ids)
+        for f in db.scalars(select(MembershipFreeze).join(Membership, Membership.id == MembershipFreeze.membership_id)
+                            .where(Membership.gym_id == gym.id)):
+            if f.membership_id in keep:
+                freezes[f.membership_id].append(f)
+        for mid, s in db.execute(select(Payment.membership_id, func.sum(Payment.amount_paise))
+                                 .join(Membership, Membership.id == Payment.membership_id)
+                                 .where(Membership.gym_id == gym.id, Payment.status == "recorded")
+                                 .group_by(Payment.membership_id)):
+            if mid in keep:
+                paid[mid] = int(s or 0)
+        for mid, s in db.execute(select(CreditApplication.membership_id, func.sum(CreditApplication.amount_paise))
+                                 .join(Membership, Membership.id == CreditApplication.membership_id)
+                                 .where(Membership.gym_id == gym.id, CreditApplication.reversed_at.is_(None))
+                                 .group_by(CreditApplication.membership_id)):
+            if mid in keep:
+                paid[mid] = paid.get(mid, 0) + int(s or 0)
+    elif ms_ids:
         for chunk in _chunks(ms_ids, 1000):
             for f in db.scalars(select(MembershipFreeze).where(MembershipFreeze.membership_id.in_(chunk))):
                 freezes[f.membership_id].append(f)
@@ -105,15 +131,17 @@ def load_states(db: Session, gym: Gym, member_ids: list[str] | None = None) -> d
                 paid[mid] = paid.get(mid, 0) + int(s or 0)
     credit_q = select(Payment.member_id, func.sum(Payment.amount_paise)).where(
         Payment.gym_id == gym.id, Payment.membership_id.is_(None), Payment.status == "recorded")
-    if member_ids is not None:
+    if not whole:
         credit_q = credit_q.where(Payment.member_id.in_(member_ids))
-    credits = {k: int(v or 0) for k, v in db.execute(credit_q.group_by(Payment.member_id))}
+    credits = {k: int(v or 0) for k, v in db.execute(credit_q.group_by(Payment.member_id))
+               if wanted is None or k in wanted}
     used_q = select(CreditApplication.member_id, func.sum(CreditApplication.amount_paise)).where(
         CreditApplication.gym_id == gym.id, CreditApplication.reversed_at.is_(None))
-    if member_ids is not None:
+    if not whole:
         used_q = used_q.where(CreditApplication.member_id.in_(member_ids))
     for k, v in db.execute(used_q.group_by(CreditApplication.member_id)):
-        credits[k] = credits.get(k, 0) - int(v or 0)
+        if wanted is None or k in wanted:
+            credits[k] = credits.get(k, 0) - int(v or 0)
 
     by_member: dict[str, list] = defaultdict(list)
     for m in ms:

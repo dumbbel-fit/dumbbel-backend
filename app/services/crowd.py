@@ -5,6 +5,7 @@ typical      = the same estimate at the same time on the same weekday over the l
 busy level   = inside_now vs the gym's capacity (if set) or vs a "busy hour" for this gym (90th percentile
                of daily peaks over 4 weeks). quiet < 35 % ≤ moderate < 65 % ≤ busy < 90 % ≤ packed.
 """
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 
@@ -57,9 +58,16 @@ def gym_crowd(db: Session, gym: Gym, now: datetime | None = None) -> dict:
     by_day: dict[date, list[tuple[str, datetime]]] = defaultdict(list)
     for mid, at in rows:
         by_day[at.astimezone(z).date()].append((mid, at))
+    times: dict[int, list[datetime]] = {}
+    for dr in by_day.values():  # each day sorted by time once, so a window is a slice (not a pass over the whole day)
+        dr.sort(key=lambda x: x[1])
+        times[id(dr)] = [a for _, a in dr]
 
     def occ(day_rows, t: datetime) -> int:
-        return len({m for m, a in day_rows if t - win <= a <= t})
+        ts = times.get(id(day_rows))
+        if ts is None:  # a day with no check-ins (by_day is a defaultdict)
+            return 0
+        return len({m for m, _ in day_rows[bisect_left(ts, t - win):bisect_right(ts, t)]})
 
     now_count = len({m for m, a in rows if now - win <= a <= now})
     local_now = now.astimezone(z)

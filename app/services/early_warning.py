@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 IST = timezone(timedelta(hours=5, minutes=30))
 WEEKS = 12            # weeks of history loaded per gym
 HORIZON = 28          # forecast window, days
+FEW_GYMS = 20         # up to this many gyms, queries name them; more, and every gym is read and filtered here
 PRIOR_PLANS = 10      # how many "platform-average" plans a gym's own renewal rate is blended with
 PLAN_DENIED = "('expired','cancelled','frozen','suspended','not_started')"
 # what a membership is worth if it renews: what the member paid, else today's plan price (imported rows carry ₹0)
@@ -70,9 +71,10 @@ def _plural(n, one, many=None) -> str:
 # =====================================================================================================
 # Data (SQL). Everything is "as of" `td`: nothing created after that day is counted.
 # =====================================================================================================
-def load(db: Session, td: date, gym_ids: list[str] | None = None) -> dict[str, dict]:
+def load(db: Session, td: date, gym_ids: list[str] | None = None, outcome_only: bool = False) -> dict[str, dict]:
     """Per gym: 12 weeks of check-ins / payments / joins, active base now and 4 weeks ago, plans ending in the next
-    4 weeks with each member's recent visits, renewal history, and the last time staff used the app."""
+    4 weeks with each member's recent visits, renewal history, and the last time staff used the app.
+    `outcome_only`: just the active base today and money per week (the rest stays at its empty default)."""
     end_utc = utc_start(td + timedelta(days=1))
     start = td - timedelta(days=7 * WEEKS - 1)
     P = {"td": td, "start": start, "start_utc": utc_start(start), "end_utc": end_utc}
@@ -96,37 +98,31 @@ def load(db: Session, td: date, gym_ids: list[str] | None = None) -> dict[str, d
     if not out:
         return out
     ids = list(out)
-    IDS = " AND gym_id IN (" + ",".join(f":x{i}" for i in range(len(ids))) + ")"
+    if len(ids) <= FEW_GYMS:
+        IDS = " AND gym_id IN (" + ",".join(f":x{i}" for i in range(len(ids))) + ")"
+        P.update({f"x{i}": g for i, g in enumerate(ids)})
+    else:
+        # Many gyms: no id list in the SQL — with a long IN list MySQL reads each gym's rows through the per-gym index
+        # (30 s+ at 3 lakh members) instead of one range of the date index (~1 s). Other gyms' rows are dropped below.
+        IDS = ""
     M_IDS = IDS.replace("gym_id", "m.gym_id")
-    P.update({f"x{i}": g for i, g in enumerate(ids)})
 
-    for r in _rows(db, f"""SELECT gym_id, FLOOR(DATEDIFF(:td, local_date) / 7) wk, COUNT(*) n, COUNT(DISTINCT member_id) u
-                           FROM checkins WHERE result = 'success' AND local_date BETWEEN :start AND :td{IDS}
-                           GROUP BY gym_id, wk""", **P):
-        k = int(r["wk"])
-        out[r["gym_id"]]["ci"][k], out[r["gym_id"]]["uv"][k] = int(r["n"]), int(r["u"])
-    for r in _rows(db, f"SELECT gym_id, MIN(local_date) d FROM checkins WHERE result = 'success' AND local_date <= :td{IDS} GROUP BY gym_id", **P):
-        out[r["gym_id"]]["first_ci"] = _d(r["d"])
+    def Q(sql: str, **p) -> list[dict]:  # rows for the gyms being assessed only
+        return [r for r in _rows(db, sql, **p) if r["gym_id"] in out]
+
     pay_day = "DATE(DATE_ADD(paid_at, INTERVAL 330 MINUTE))"
-    for r in _rows(db, f"""SELECT gym_id, FLOOR(DATEDIFF(:td, {pay_day}) / 7) wk, COUNT(*) n, SUM(amount_paise) v
+    for r in Q(f"""SELECT gym_id, FLOOR(DATEDIFF(:td, {pay_day}) / 7) wk, COUNT(*) n, SUM(amount_paise) v
                            FROM payments WHERE status = 'recorded' AND source <> 'import' AND paid_at >= :start_utc AND paid_at < :end_utc{IDS}
                            GROUP BY gym_id, wk""", **P):
         k = int(r["wk"])
         if 0 <= k < WEEKS:
             out[r["gym_id"]]["pay_n"][k], out[r["gym_id"]]["pay_v"][k] = int(r["n"]), int(r["v"] or 0)
-    for r in _rows(db, f"""SELECT gym_id, MIN(paid_at) d FROM payments WHERE status = 'recorded' AND source <> 'import'
-                           AND paid_at < :end_utc{IDS} GROUP BY gym_id""", **P):
-        out[r["gym_id"]]["first_pay"] = (r["d"].replace(tzinfo=timezone.utc).astimezone(IST)).date() if r["d"] else None
-    for r in _rows(db, f"""SELECT gym_id, FLOOR(DATEDIFF(:td, DATE(DATE_ADD(created_at, INTERVAL 330 MINUTE))) / 7) wk, COUNT(*) n
-                           FROM gym_members WHERE source <> 'import' AND created_at >= :start_utc AND created_at < :end_utc{IDS}
-                           GROUP BY gym_id, wk""", **P):
-        k = int(r["wk"])
-        if 0 <= k < WEEKS:
-            out[r["gym_id"]]["joins"][k] = int(r["n"])
 
     # active base and how many of them came in during the 14 days before, today and 4 weeks ago
     for key, d in (("now", td), ("28", td - timedelta(days=28))):
-        for r in _rows(db, f"""SELECT m.gym_id, COUNT(DISTINCT m.member_id) live, COUNT(DISTINCT c.member_id) seen
+        if outcome_only and key != "now":
+            continue
+        for r in Q(f"""SELECT m.gym_id, COUNT(DISTINCT m.member_id) live, COUNT(DISTINCT c.member_id) seen
                                FROM memberships m
                                LEFT JOIN (SELECT DISTINCT member_id FROM checkins WHERE result = 'success'
                                           AND local_date BETWEEN :a AND :d{IDS}) c ON c.member_id = m.member_id
@@ -134,19 +130,45 @@ def load(db: Session, td: date, gym_ids: list[str] | None = None) -> dict[str, d
                                AND m.created_at < :cut{M_IDS} GROUP BY m.gym_id""",
                        **P, d=d, a=d - timedelta(days=13), cut=utc_start(d + timedelta(days=1))):
             out[r["gym_id"]][f"active_{key}"], out[r["gym_id"]][f"seen_{key}"] = int(r["live"]), int(r["seen"] or 0)
+    if outcome_only:  # the backtest only needs what happened afterwards: active members and money per week
+        return out
+
+    for r in Q(f"""SELECT gym_id, FLOOR(DATEDIFF(:td, local_date) / 7) wk, COUNT(*) n, COUNT(DISTINCT member_id) u
+                           FROM checkins WHERE result = 'success' AND local_date BETWEEN :start AND :td{IDS}
+                           GROUP BY gym_id, wk""", **P):
+        k = int(r["wk"])
+        out[r["gym_id"]]["ci"][k], out[r["gym_id"]]["uv"][k] = int(r["n"]), int(r["u"])
+    for r in Q(f"""SELECT g.id gym_id, (SELECT c.local_date FROM checkins c WHERE c.gym_id = g.id AND c.result = 'success'
+                                                AND c.local_date <= :td ORDER BY c.local_date LIMIT 1) d
+                           FROM gyms g WHERE 1=1{IDS.replace('gym_id', 'g.id')}""", **P):
+        if r["d"] is not None:
+            out[r["gym_id"]]["first_ci"] = _d(r["d"])
+    for r in Q(f"""SELECT g.id gym_id, (SELECT p.paid_at FROM payments p WHERE p.gym_id = g.id AND p.status = 'recorded'
+                                                AND p.source <> 'import' AND p.paid_at < :end_utc ORDER BY p.paid_at LIMIT 1) d
+                           FROM gyms g WHERE 1=1{IDS.replace('gym_id', 'g.id')}""", **P):
+        if r["d"] is not None:
+            out[r["gym_id"]]["first_pay"] = (r["d"].replace(tzinfo=timezone.utc).astimezone(IST)).date()
+    for r in Q(f"""SELECT gym_id, FLOOR(DATEDIFF(:td, DATE(DATE_ADD(created_at, INTERVAL 330 MINUTE))) / 7) wk, COUNT(*) n
+                           FROM gym_members WHERE source <> 'import' AND created_at >= :start_utc AND created_at < :end_utc{IDS}
+                           GROUP BY gym_id, wk""", **P):
+        k = int(r["wk"])
+        if 0 <= k < WEEKS:
+            out[r["gym_id"]]["joins"][k] = int(r["n"])
+
 
     # plans ending in the next 4 weeks that have no next plan yet, with the member's visits in the last 14 days
-    for r in _rows(db, f"""SELECT m.gym_id, m.id, {VALUE} v, m.end_date,
-                                  (SELECT COUNT(*) FROM checkins c WHERE c.member_id = m.member_id AND c.result = 'success'
-                                   AND c.local_date BETWEEN :a14 AND :td) visits
+    for r in Q(f"""SELECT m.gym_id, m.id, {VALUE} v, m.end_date, COALESCE(vc.n, 0) visits
                            FROM memberships m LEFT JOIN plans pl ON pl.id = m.plan_id
+                           LEFT JOIN (SELECT member_id, COUNT(*) n FROM checkins WHERE result = 'success'
+                                      AND local_date BETWEEN :a14 AND :td AND member_id IS NOT NULL GROUP BY member_id) vc
+                                ON vc.member_id = m.member_id
                            WHERE m.state <> 'cancelled' AND m.end_date BETWEEN :td AND :h AND m.created_at < :end_utc
                            AND NOT {NEXT}{M_IDS}""", **P, a14=td - timedelta(days=13), h=td + timedelta(days=HORIZON - 1)):
         out[r["gym_id"]]["expiring"].append({"value": int(r["v"] or 0), "visits": int(r["visits"] or 0)})
 
     # renewals: plans that ended 15–60 days ago (recent) and 61–150 days ago (before), renewed or not
     for key, a, b in (("ren_recent", 60, 15), ("ren_prev", 150, 61)):
-        for r in _rows(db, f"""SELECT m.gym_id, COUNT(*) ended, SUM(CASE WHEN {NEXT} THEN 1 ELSE 0 END) renewed
+        for r in Q(f"""SELECT m.gym_id, COUNT(*) ended, SUM(CASE WHEN {NEXT} THEN 1 ELSE 0 END) renewed
                                FROM memberships m WHERE m.state <> 'cancelled' AND m.end_date BETWEEN :a AND :b
                                AND m.created_at < :end_utc{M_IDS} GROUP BY m.gym_id""",
                        **P, a=td - timedelta(days=a), b=td - timedelta(days=b)):
@@ -154,7 +176,7 @@ def load(db: Session, td: date, gym_ids: list[str] | None = None) -> dict[str, d
 
     # the last time anyone on the gym's staff did something in DUMBBEL: an audited action (our own team's console
     # actions don't count), scanning a member in, or recording a payment
-    for r in _rows(db, f"""SELECT x.gym_id, MAX(x.at) last_at FROM (
+    for r in Q(f"""SELECT x.gym_id, MAX(x.at) last_at FROM (
                              SELECT a.gym_id, MAX(a.at) at FROM audit_log a
                              JOIN gym_staff s ON s.gym_id = a.gym_id AND s.user_id = a.actor_user_id
                              WHERE a.at < :end_utc AND a.action NOT LIKE 'console.%'{IDS.replace('gym_id', 'a.gym_id')} GROUP BY a.gym_id
@@ -164,7 +186,7 @@ def load(db: Session, td: date, gym_ids: list[str] | None = None) -> dict[str, d
                              SELECT gym_id, MAX(created_at) FROM payments WHERE recorded_by IS NOT NULL AND source <> 'import'
                              AND created_at < :end_utc{IDS} GROUP BY gym_id) x GROUP BY x.gym_id""", **P):
         out[r["gym_id"]]["last_staff"] = (r["last_at"].replace(tzinfo=timezone.utc).astimezone(IST)).date() if r["last_at"] else None
-    for r in _rows(db, f"""SELECT gym_id, COUNT(DISTINCT member_id) n FROM checkins WHERE result IN {PLAN_DENIED}
+    for r in Q(f"""SELECT gym_id, COUNT(DISTINCT member_id) n FROM checkins WHERE result IN {PLAN_DENIED}
                            AND local_date BETWEEN :a AND :td{IDS} GROUP BY gym_id""", **P, a=td - timedelta(days=27)):
         out[r["gym_id"]]["denied_4w"] = int(r["n"])
     return out
@@ -179,7 +201,8 @@ def learn_renewal_model(db: Session, td: date) -> dict:
                                    AND c.local_date BETWEEN DATE_SUB(m.end_date, INTERVAL 13 DAY) AND m.end_date) >= 2 engaged,
                                   CASE WHEN {NEXT} THEN 1 ELSE 0 END renewed
                            FROM memberships m JOIN gyms g ON g.id = m.gym_id AND g.is_test = 0
-                           JOIN (SELECT gym_id, MIN(local_date) f FROM checkins WHERE result = 'success' GROUP BY gym_id) fc
+                           JOIN (SELECT g2.id gym_id, (SELECT c2.local_date FROM checkins c2 WHERE c2.gym_id = g2.id
+                                   AND c2.result = 'success' ORDER BY c2.local_date LIMIT 1) f FROM gyms g2) fc
                                 ON fc.gym_id = m.gym_id AND fc.f <= DATE_SUB(m.end_date, INTERVAL 13 DAY)
                            WHERE m.state <> 'cancelled' AND m.end_date BETWEEN :a AND :b AND m.created_at < :end_utc) x
                          GROUP BY x.engaged""",
@@ -207,6 +230,24 @@ def learn_renewal_model(db: Session, td: date) -> dict:
             "basis": "learned" if enough else "assumed",
             "groups": {k: {"plans": v[0], "renewed": v[1], "rate_pct": round(v[1] / v[0] * 100, 1) if v[0] else None}
                        for k, v in g.items()}}
+
+
+MODEL_TTL = 6 * 3600  # the renewal model learns from plans that ended 15–180 days ago: it moves slowly
+
+
+def renewal_model(db: Session, td: date) -> dict:
+    """learn_renewal_model, kept for a few hours per day (it reads every plan of the last 6 months: ~10 s at 3 lakh
+    members). The key includes the set of test gyms, which the model leaves out."""
+    import json
+    from app.services.cache import cache
+    from app.services.testgyms import cache_tag
+    key = f"ew:model:{td.isoformat()}:{cache_tag(db)}"
+    hit = cache.get(key)
+    if hit:
+        return json.loads(hit)
+    model = learn_renewal_model(db, td)
+    cache.set(key, json.dumps(model), ex=MODEL_TTL)
+    return model
 
 
 # =====================================================================================================
@@ -392,7 +433,7 @@ def score_gym(d: dict, model: dict, td: date) -> dict:
 # =====================================================================================================
 def assess_all(db: Session, td: date | None = None, gym_ids: list[str] | None = None) -> dict:
     td = td or today_ist()
-    model = learn_renewal_model(db, td)
+    model = renewal_model(db, td)
     gyms = [score_gym(d, model, td) for d in load(db, td, gym_ids).values()]
     gyms.sort(key=lambda g: (-g["risk"], -g["forecast"]["renewal_at_risk_paise"]))
     live = [g for g in gyms if not g["is_test"]]
@@ -421,7 +462,7 @@ def backtest(db: Session, td: date | None = None, points=(28, 56, 84)) -> dict:
         past = {g["gym_id"]: g for g in assess_all(db, then)["gyms"] if not g["is_test"]}
         if not past:
             continue
-        now = load(db, after, list(past))
+        now = load(db, after, list(past), outcome_only=True)  # only active_now and pay_v are read below
         for gid, g in past.items():
             d = now.get(gid)
             if not d:

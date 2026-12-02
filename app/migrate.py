@@ -40,6 +40,20 @@ def auto_migrate(engine):
                     if missing:
                         conn.execute(text(f"ALTER TABLE `{table.name}` MODIFY COLUMN {ddl}"))
                         changed.append(f"{table.name}.{col.name} +{missing}")
+            # new plain (non-unique) indexes. Built online (reads and writes carry on); a unique one is never added
+            # here, since existing rows could break it.
+            have = {r[0] for r in conn.execute(text(
+                "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=:s AND TABLE_NAME=:t"),
+                {"s": db_name, "t": table.name})}
+            for ix in table.indexes:
+                if ix.unique or not ix.name or ix.name in have:
+                    continue
+                cols = ", ".join(f"`{c.name}`" for c in ix.columns)
+                try:
+                    conn.execute(text(f"ALTER TABLE `{table.name}` ADD INDEX `{ix.name}` ({cols}), ALGORITHM=INPLACE, LOCK=NONE"))
+                    changed.append(f"{table.name} +index {ix.name}")
+                except Exception as e:  # never block startup on an index: the app works without it, just slower
+                    log.error("could not add index %s on %s: %s", ix.name, table.name, str(e)[:300])
     if changed:
         log.info("schema migrated: %s", ", ".join(changed))
     return changed

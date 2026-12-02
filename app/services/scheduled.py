@@ -2,6 +2,7 @@
 or manually:  python -m app.services.scheduled <job_name>"""
 import logging
 import sys
+from collections import defaultdict
 from datetime import timedelta
 
 from sqlalchemy import delete, func, select, update
@@ -13,7 +14,7 @@ from app.services.cache import cache
 from app.services.core import gym_settings
 from app.services.jobs import enqueue
 from app.services.push import send_push
-from app.services.rules import load_states, streaks, visit_days
+from app.services.rules import load_states, streaks
 from app.utils import local_midnight_utc, rupees, today_in, utcnow
 
 log = logging.getLogger("dumbbel.cron")
@@ -27,8 +28,13 @@ def sync_membership_states():
             max_days = int(gym_settings(g)["max_freeze_days"])
             ms_list = db.scalars(select(Membership).where(Membership.gym_id == g.id, Membership.state != "cancelled",
                                                           Membership.end_date >= today - timedelta(days=1))).all()
+            frs_of = defaultdict(list)  # every freeze of these memberships, loaded in batches (not one query each)
+            ids = [m.id for m in ms_list]
+            for i in range(0, len(ids), 1000):
+                for f in db.scalars(select(MembershipFreeze).where(MembershipFreeze.membership_id.in_(ids[i:i + 1000]))):
+                    frs_of[f.membership_id].append(f)
             for m in ms_list:
-                frs = db.scalars(select(MembershipFreeze).where(MembershipFreeze.membership_id == m.id)).all()
+                frs = frs_of.get(m.id, [])
                 for f in frs:  # auto-close open-ended freezes at the limit
                     if f.to_date is None and f.ended_at is None:
                         other = sum(x.days for x in frs if x.id != f.id)
@@ -43,11 +49,20 @@ def sync_membership_states():
 def nightly_stats():
     sync_membership_states()
     with session_scope() as db:
-        for g in db.scalars(select(Gym).where(Gym.status == "active")):
+        for g in db.scalars(select(Gym).where(Gym.status == "active")).all():
             today = today_in(g.timezone)
-            for gm in db.scalars(select(GymMember).where(GymMember.gym_id == g.id, GymMember.last_checkin_at.is_not(None))):
-                _, best = streaks(visit_days(db, gm.id), today)
-                gm.best_streak = max(gm.best_streak or 0, best)
+            gms = db.scalars(select(GymMember).where(GymMember.gym_id == g.id, GymMember.last_checkin_at.is_not(None))).all()
+            # every member's visit days in a few batched queries (one query per member took minutes at 3 lakh members)
+            for i in range(0, len(gms), 500):
+                chunk = gms[i:i + 500]
+                days = defaultdict(set)
+                for mid, d in db.execute(select(Checkin.member_id, Checkin.local_date).where(
+                        Checkin.member_id.in_([gm.id for gm in chunk]), Checkin.result == "success").distinct()):
+                    days[mid].add(d)
+                for gm in chunk:
+                    _, best = streaks(sorted(days.get(gm.id, ())), today)
+                    gm.best_streak = max(gm.best_streak or 0, best)
+                db.flush()
             cache.delete(f"gymavg:{g.id}")
     log.info("nightly.stats done")
 
@@ -63,10 +78,16 @@ def membership_notifications():
             rows = db.execute(select(Membership, GymMember).join(GymMember, GymMember.id == Membership.member_id).where(
                 Membership.gym_id == g.id, Membership.state != "cancelled", Membership.end_date.in_(list(targets)),
                 GymMember.status == "active", GymMember.claim_disputed_at.is_(None))).all()
+            # latest start of each member's live memberships, in batches: a later one means they already renewed
+            latest: dict[str, object] = {}
+            mids = list({gm.id for _, gm in rows})
+            for i in range(0, len(mids), 1000):
+                for mid, d in db.execute(select(Membership.member_id, func.max(Membership.start_date)).where(
+                        Membership.member_id.in_(mids[i:i + 1000]), Membership.state != "cancelled").group_by(Membership.member_id)):
+                    latest[mid] = d
             for m, gm in rows:
                 # skip if they already renewed (a later membership exists)
-                if db.scalar(select(Membership.id).where(Membership.member_id == gm.id, Membership.state != "cancelled",
-                                                         Membership.start_date > m.end_date).limit(1)):
+                if latest.get(gm.id) is not None and latest[gm.id] > m.end_date:
                     continue
                 kind = targets[m.end_date]
                 if kind == "ended":

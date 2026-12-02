@@ -197,6 +197,16 @@ def remove_staff(staffId: str, ctx: GymCtx = Depends(perm_ctx("staff.manage")), 
 
 
 # ---------------- summary & insights ----------------
+def first_plan_at(db: Session, member_ids) -> dict:
+    """When each member's first non-cancelled membership was created (batched). A membership created after that is
+    a renewal — the same as asking, plan by plan, whether an earlier one exists."""
+    ids, out = list(set(member_ids)), {}
+    for i in range(0, len(ids), 1000):
+        out.update(dict(db.execute(select(Membership.member_id, func.min(Membership.created_at)).where(
+            Membership.member_id.in_(ids[i:i + 1000]), Membership.state != "cancelled").group_by(Membership.member_id)).all()))
+    return out
+
+
 def _visits_last(db: Session, gym_id: str, since, member_ids=None) -> Counter:
     q = select(Checkin.member_id, func.count(func.distinct(Checkin.local_date))).where(
         Checkin.gym_id == gym_id, Checkin.result == "success", Checkin.local_date >= since)
@@ -317,7 +327,10 @@ def summary(ctx: GymCtx = Depends(gym_ctx), db: Session = Depends(get_db)):
     visits_today = db.scalar(select(func.count()).select_from(Checkin).where(*ok_today)) or 0
     plan_denied_today = db.scalar(select(func.count(func.distinct(Checkin.member_id))).where(
         Checkin.gym_id == gym.id, Checkin.local_date == today, Checkin.result.in_(PLAN_DENIALS))) or 0
-    first_in = db.scalar(select(Checkin).where(*ok_today).order_by(Checkin.at).limit(1))
+    # earliest time from today's rows first (ORDER BY at LIMIT 1 alone walks the gym's whole history in time order)
+    first_at = db.scalar(select(func.min(Checkin.at)).where(*ok_today))
+    first_in = db.scalar(select(Checkin).where(*ok_today, Checkin.at == first_at).order_by(Checkin.at).limit(1)) \
+        if first_at is not None else None
     inside_now = db.scalar(select(func.count(func.distinct(Checkin.member_id))).where(
         Checkin.gym_id == gym.id, Checkin.result == "success",
         Checkin.at >= now - timedelta(minutes=INSIDE_WINDOW_MIN))) or 0
@@ -331,11 +344,8 @@ def summary(ctx: GymCtx = Depends(gym_ctx), db: Session = Depends(get_db)):
     month_ms = db.execute(select(Membership.member_id, Membership.created_at).where(
         Membership.gym_id == gym.id, Membership.created_at >= month_start_utc, Membership.source == "manual",
         Membership.state != "cancelled")).all()
-    renewals_month = 0
-    for mid, created in month_ms:
-        if db.scalar(select(Membership.id).where(Membership.member_id == mid, Membership.created_at < created,
-                                                 Membership.state != "cancelled").limit(1)):
-            renewals_month += 1
+    first_plan = first_plan_at(db, [mid for mid, _ in month_ms])
+    renewals_month = sum(1 for mid, created in month_ms if first_plan.get(mid) is not None and first_plan[mid] < created)
     numbers = {"active_members": len(data["live"]), "total_members": len(data["rows"]),
                "checkins_today": checkins_today, "visits_today": visits_today, "inside_now": inside_now,
                "inside_now_window_min": INSIDE_WINDOW_MIN,

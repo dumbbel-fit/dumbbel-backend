@@ -182,16 +182,12 @@ SELECT g.id, g.name, g.code_prefix, g.city, g.area, g.status, g.is_test, g.creat
   (SELECT COUNT(*) FROM gym_members gm WHERE gm.gym_id=g.id AND gm.status='active') members,
   (SELECT COUNT(*) FROM gym_members gm JOIN users uu ON uu.id=gm.user_id WHERE gm.gym_id=g.id AND gm.status='active' AND uu.first_login_at IS NOT NULL) on_app,
   (SELECT COUNT(DISTINCT m.member_id) FROM memberships m WHERE m.gym_id=g.id AND m.state<>'cancelled' AND m.start_date<=:td AND m.end_date>=:td) active_members,
-  (SELECT COUNT(*) FROM checkins c WHERE c.gym_id=g.id AND c.result='success' AND c.local_date>=:sd) checkins,
-  (SELECT COUNT(*) FROM checkins c WHERE c.gym_id=g.id AND c.result='success' AND c.local_date>=:psd AND c.local_date<:sd) checkins_prev,
   (SELECT COALESCE(SUM(p.amount_paise),0) FROM payments p WHERE p.gym_id=g.id AND p.status='recorded' AND p.source<>'import' AND p.paid_at>=:s) gmv,
   (SELECT COALESCE(SUM(p.amount_paise),0) FROM payments p WHERE p.gym_id=g.id AND p.status='recorded' AND p.source<>'import' AND p.paid_at>=:ps AND p.paid_at<:s) gmv_prev,
-  (SELECT MAX(c.at) FROM checkins c WHERE c.gym_id=g.id AND c.result='success') last_checkin_at,
   (SELECT COUNT(*) FROM gym_staff s WHERE s.gym_id=g.id AND s.status<>'deactivated') staff,
   (SELECT COUNT(*) FROM gym_upi_accounts a WHERE a.gym_id=g.id AND a.active=1) upi_ids,
   (SELECT COUNT(*) FROM plans pl WHERE pl.gym_id=g.id AND pl.active=1) plans,
   (SELECT COUNT(*) FROM gym_members gm WHERE gm.gym_id=g.id) members_all,
-  (SELECT COUNT(*) FROM checkins c WHERE c.gym_id=g.id AND c.result='success' AND c.local_date=:td) checkins_today,
   (SELECT COALESCE(SUM(p.amount_paise),0) FROM payments p WHERE p.gym_id=g.id AND p.status='recorded' AND p.paid_at>=:tu) collected_today,
   (SELECT COALESCE(SUM(p.amount_paise),0) FROM payments p WHERE p.gym_id=g.id AND p.status='recorded' AND p.paid_at>=:mu) collected_month,
   (SELECT COALESCE(SUM(p.amount_paise),0) FROM payments p WHERE p.gym_id=g.id AND p.status='recorded') collected_all,
@@ -199,17 +195,26 @@ SELECT g.id, g.name, g.code_prefix, g.city, g.area, g.status, g.is_test, g.creat
   (SELECT w.status FROM gym_whatsapp w WHERE w.gym_id=g.id) whatsapp,
   (SELECT MAX(a.at) FROM audit_log a WHERE a.gym_id=g.id) last_activity_at,
   (SELECT COUNT(*) FROM payments p WHERE p.gym_id=g.id AND p.status='recorded' AND p.source<>'import' AND p.paid_at>=:s) payments,
-  (SELECT COUNT(*) FROM memberships m WHERE m.gym_id=g.id AND m.source='manual' AND m.created_at>=:s) sold,
   (SELECT COUNT(*) FROM memberships m WHERE m.gym_id=g.id AND m.state<>'cancelled' AND m.end_date>=:sd AND m.end_date<:td) ended,
   (SELECT COUNT(*) FROM memberships m WHERE m.gym_id=g.id AND m.state<>'cancelled' AND m.end_date>=:sd AND m.end_date<:td
      AND EXISTS (SELECT 1 FROM memberships n WHERE n.member_id=m.member_id AND n.state<>'cancelled' AND n.start_date>m.start_date)) renewed,
   (SELECT COUNT(*) FROM memberships m WHERE m.gym_id=g.id AND m.state<>'cancelled' AND m.end_date>=:td AND m.end_date<=DATE_ADD(:td, INTERVAL 7 DAY)) expiring_7d,
-  (SELECT COUNT(DISTINCT c.member_id) FROM checkins c WHERE c.gym_id=g.id AND c.result IN ('expired','cancelled','frozen','suspended','not_started') AND c.local_date>=:sd) plan_denied,
-  (SELECT COUNT(DISTINCT c.member_id) FROM checkins c WHERE c.gym_id=g.id AND c.result IN ('expired','cancelled','frozen','suspended','not_started') AND c.local_date=:td) plan_denied_today,
   (SELECT COUNT(*) FROM users uu JOIN gym_members gm ON gm.user_id=uu.id WHERE gm.gym_id=g.id AND gm.status='active' AND uu.last_login_at>=DATE_SUB(:tu, INTERVAL 30 DAY)) mau
 FROM gyms g LEFT JOIN users u ON u.id = g.owner_user_id"""
 
 PLAN_IN = "('expired','cancelled','frozen','suspended','not_started')"  # check-ins refused because of the plan
+# Per-gym numbers over a date range, one grouped query each instead of a sub-query per gym: inside a per-gym sub-query
+# MySQL can't use the date part of an index, so each gym's whole check-in history was read. Same numbers (a gym with
+# no rows gets 0, or None for last_checkin_at, as the sub-query gave).
+GYM_GROUPED = {
+    "checkins": "SELECT gym_id k, COUNT(*) v FROM checkins WHERE result='success' AND local_date>=:sd GROUP BY gym_id",
+    "checkins_prev": "SELECT gym_id k, COUNT(*) v FROM checkins WHERE result='success' AND local_date>=:psd AND local_date<:sd GROUP BY gym_id",
+    "last_checkin_at": "SELECT gym_id k, MAX(at) v FROM checkins WHERE result='success' GROUP BY gym_id",
+    "checkins_today": "SELECT gym_id k, COUNT(*) v FROM checkins WHERE result='success' AND local_date=:td GROUP BY gym_id",
+    "sold": "SELECT gym_id k, COUNT(*) v FROM memberships WHERE source='manual' AND created_at>=:s GROUP BY gym_id",
+    "plan_denied": f"SELECT gym_id k, COUNT(DISTINCT member_id) v FROM checkins WHERE result IN {PLAN_IN} AND local_date>=:sd GROUP BY gym_id",
+    "plan_denied_today": f"SELECT gym_id k, COUNT(DISTINCT member_id) v FROM checkins WHERE result IN {PLAN_IN} AND local_date=:td GROUP BY gym_id",
+}
 DUES_BY_GYM = DUES_SQL.replace("SELECT COALESCE(SUM(", "SELECT m.gym_id, COALESCE(SUM(", 1) + " GROUP BY m.gym_id"
 
 
@@ -255,10 +260,9 @@ SETUP_FLAGS = ("No members yet", "Low app adoption", "No UPI ID", "No active pla
 def _early_warning(db: Session) -> dict:
     """Early-warning assessment per approved gym (test gyms included), cached. Never breaks the gym table: on any
     error the old rule-based health is used instead."""
-    from app.routers.insights import cached
-    from app.services import early_warning as ew
     try:
-        return {g["gym_id"]: g for g in cached("gh:allx", False, lambda: ew.assess_all(db))["gyms"]}
+        from app.routers.gym_health import all_assessments
+        return {g["gym_id"]: g for g in all_assessments(db)["gyms"]}
     except Exception:  # noqa: BLE001
         log.exception("early warning failed; falling back to rule-based health")
         return {}
@@ -270,8 +274,36 @@ def at_risk(r: dict) -> bool:
     return r["risk_level"] in ("at_risk", "critical") if r.get("risk_level") else r["health"] < 60
 
 
+GYM_ROWS_TTL = 120  # same as the other console numbers
+
+
+def _num(v):
+    from decimal import Decimal
+    if isinstance(v, Decimal):
+        return float(v)
+    raise TypeError(type(v).__name__)
+
+
 def gym_rows(db: Session, rng: str, status: str | None = None, q: str | None = None, include_test: bool = False) -> list[dict]:
-    """One row per gym. Test gyms are left out unless `include_test` (then each row says `is_test`)."""
+    """One row per gym. Test gyms are left out unless `include_test` (then each row says `is_test`).
+    Without a status / search filter the full table (test gyms included) is built once and kept for a couple of
+    minutes, so the gym list, its sorting and paging, cities, attention and a gym's page share it."""
+    if status or q:
+        return _gym_rows(db, rng, status, q, include_test)
+    from app.routers.insights import ckey
+    key = ckey(f"exec:gymrows:{rng}")
+    hit = cache.get(key)
+    every = json.loads(hit) if hit else None
+    if every is None:
+        every = _gym_rows(db, rng, None, None, True)
+        try:  # Decimal → float, as the API response does; any other odd value means it just isn't cached
+            cache.set(key, json.dumps(every, default=_num), ex=GYM_ROWS_TTL)
+        except (TypeError, ValueError):
+            log.warning("gym rows not cached: a value isn't plain JSON")
+    return every if include_test else [r for r in every if not r["is_test"]]
+
+
+def _gym_rows(db: Session, rng: str, status: str | None, q: str | None, include_test: bool) -> list[dict]:
     w = _window(rng)
     m_first = w["today"].replace(day=1)
     P = {"s": w["start_utc"], "ps": w["pstart_utc"], "sd": w["start"], "psd": w["pstart"], "td": w["today"],
@@ -290,7 +322,10 @@ def gym_rows(db: Session, rng: str, status: str | None = None, q: str | None = N
         sql += " WHERE " + " AND ".join(extra)
     out = []
     early = _early_warning(db)
+    grouped = {k: {x["k"]: x["v"] for x in rows(db, q, all_gyms=True, **P)} for k, q in GYM_GROUPED.items()}
     for r in rows(db, sql, all_gyms=True, **P):  # per-gym subqueries: test gyms are filtered by the WHERE above
+        for k, vals in grouped.items():
+            r[k] = vals.get(r["id"], None if k == "last_checkin_at" else 0)
         score, flags = _health(r, w)
         a = early.get(r["id"]) if r["status"] == "active" else None
         if a:  # performance from the early warning, setup gaps from the checklist rules

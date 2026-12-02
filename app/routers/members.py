@@ -121,14 +121,12 @@ def month_member_ids(db: Session, gym, today, which: str) -> set[str]:
     if which == "new_month":
         return set(db.scalars(select(GymMember.id).where(GymMember.gym_id == gym.id, GymMember.created_at >= start,
                                                          GymMember.source != "import")))
-    out = set()
-    for mid, created in db.execute(select(Membership.member_id, Membership.created_at).where(
-            Membership.gym_id == gym.id, Membership.created_at >= start, Membership.source == "manual",
-            Membership.state != "cancelled")).all():
-        if db.scalar(select(Membership.id).where(Membership.member_id == mid, Membership.created_at < created,
-                                                 Membership.state != "cancelled").limit(1)):
-            out.add(mid)
-    return out
+    from app.routers.staff import first_plan_at
+    month_ms = db.execute(select(Membership.member_id, Membership.created_at).where(
+        Membership.gym_id == gym.id, Membership.created_at >= start, Membership.source == "manual",
+        Membership.state != "cancelled")).all()
+    first = first_plan_at(db, [mid for mid, _ in month_ms])
+    return {mid for mid, created in month_ms if first.get(mid) is not None and first[mid] < created}
 
 
 def _filtered(db: Session, ctx: GymCtx, q, status, sort):

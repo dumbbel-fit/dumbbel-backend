@@ -270,7 +270,15 @@ class Membership(Base):
     group_id: Mapped[str | None] = mapped_column(String(36))  # memberships assigned together (Add member → Custom)
     created_at = created()
     updated_at = updated()
-    __table_args__ = (Index("ix_ms_gym_end", "gym_id", "end_date"),)
+    __table_args__ = (Index("ix_ms_gym_end", "gym_id", "end_date"),
+                      # "did they renew?" (a later plan for the same member) without reading every plan row
+                      Index("ix_ms_member_state_start", "member_id", "state", "start_date", "created_at"),
+                      # platform-wide "plans ending in this period" (console)
+                      Index("ix_ms_end_state", "end_date", "state", "gym_id"),
+                      # one gym's plans sold in a period (home screen, console)
+                      Index("ix_ms_gym_created", "gym_id", "created_at"),
+                      # one gym's live / ending plans from the index alone
+                      Index("ix_ms_gym_end_cover", "gym_id", "end_date", "state", "start_date", "member_id"))
 
 
 class MembershipFreeze(Base):
@@ -313,7 +321,13 @@ class Payment(Base):
     updated_at = updated()
     __table_args__ = (UniqueConstraint("gym_id", "receipt_no", name="uq_receipt"),
                       UniqueConstraint("gym_id", "ref_guard", name="uq_payment_reference"),
-                      Index("ix_pay_gym_paid", "gym_id", "paid_at"))
+                      Index("ix_pay_gym_paid", "gym_id", "paid_at"),
+                      # platform-wide money for a period (console), answered from the index alone
+                      Index("ix_pay_paid_all", "paid_at", "status", "source", "gym_id", "amount_paise"),
+                      # paid so far per plan (dues), answered from the index alone
+                      Index("ix_pay_ms_status_amt", "membership_id", "status", "amount_paise"),
+                      # one gym's money (collected today / this month / all time) from the index alone
+                      Index("ix_pay_gym_status_paid", "gym_id", "status", "paid_at", "source", "amount_paise"))
 
 
 class Checkin(Base):
@@ -336,7 +350,17 @@ class Checkin(Base):
     created_at = created()
     __table_args__ = (Index("ix_ci_gym_at", "gym_id", "at"),
                       Index("ix_ci_member_date", "member_id", "local_date"),
-                      Index("ix_ci_gym_date_result", "gym_id", "local_date", "result"))
+                      Index("ix_ci_gym_date_result", "gym_id", "local_date", "result"),
+                      # one gym's check-ins by result then date (+ member, method, time), so "how many came in",
+                      # first/last visit day, plan refusals and per-gym adoption counts are answered from the index alone
+                      Index("ix_ci_gym_res_date_all", "gym_id", "result", "local_date", "member_id", "method", "at"),
+                      # one gym's latest successful check-in and its self (gym QR) check-ins, from the index alone
+                      Index("ix_ci_gym_res_method_at", "gym_id", "result", "method", "at"),
+                      # platform-wide check-ins for a period (console, early warning): date first so recent days are
+                      # one small range, and member/gym in the index so counts never read the rows
+                      Index("ix_ci_date_all", "local_date", "result", "gym_id", "member_id", "method", "at"),
+                      # one member's visits (streaks, "did they come in before their plan ended") from the index alone
+                      Index("ix_ci_member_date_result", "member_id", "local_date", "result"))
 
 
 class Import(Base):
