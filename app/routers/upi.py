@@ -36,6 +36,14 @@ me_router = APIRouter(prefix="/me", tags=["UPI payments"], route_class=DocRoute,
 
 VPA_RE = re.compile(r"^[a-zA-Z0-9.\-_]{2,256}@[a-zA-Z][a-zA-Z0-9.\-]{1,63}$")
 UTR_RE = re.compile(r"^\d{12}$")
+# Paytm for Business shop-QR / soundbox UPI IDs (paytm.d123…@pty, paytm.s…@…, paytmqr…@…): they take payments when the
+# member SCANS a QR in their UPI app, but refuse a payment started by "tap to pay" from another app — PhonePe says
+# "This merchant is currently not accepting payments". For these: plain QR only (no merchant fields), no app buttons.
+SCAN_ONLY_RE = re.compile(r"^(paytm\.|paytmqr)", re.IGNORECASE)
+
+
+def scan_only(vpa: str | None) -> bool:
+    return bool(SCAN_ONLY_RE.match(vpa or ""))
 
 
 # ---------------- schemas ----------------
@@ -114,7 +122,7 @@ def upi_links(r: UpiPaymentRequest) -> tuple[str, dict]:
     """App links (Google Pay, PhonePe, Paytm, BHIM, any UPI app) for every UPI ID, so the member is taken straight to
     the app with the amount filled in. Merchant IDs add the merchant fields (tr, mc). Some apps refuse "tap to pay"
     links to a personal ID; the member app then offers the QR / UPI ID as a backup. Either way the member pastes the UTR."""
-    merchant = (getattr(r, "account_type", None) or "personal") == "merchant"
+    merchant = (getattr(r, "account_type", None) or "personal") == "merchant" and not scan_only(r.vpa)
     params = {"pa": r.vpa, "pn": r.payee_name, "am": f"{r.amount_paise / 100:.2f}", "cu": "INR"}
     if merchant:
         params["tr"] = r.ref
@@ -143,10 +151,11 @@ def ser_req(r: UpiPaymentRequest, member: GymMember | None = None, receipt_no: s
         plan_name = p.name if p else None
     uri, links = upi_links(r)
     payable = r.status in ("pending", "expired")
-    merchant = (r.account_type or "personal") == "merchant"
+    qr_only = scan_only(r.vpa)
+    merchant = (r.account_type or "personal") == "merchant" and not qr_only
     return {"id": r.id, "status": r.status, "amount_paise": r.amount_paise, "vpa": r.vpa, "payee_name": r.payee_name,
             "ref": r.ref, "note": r.note, "upi_uri": uri if payable else None, "qr_payload": uri if payable else None,
-            "app_links": links if payable else None, "account_type": r.account_type or "personal",
+            "app_links": links if payable and not qr_only else None, "account_type": r.account_type or "personal",
             # intent = one-tap buttons work · qr = scan the QR inside a UPI app (or save it & "scan from gallery")
             # or pay to the UPI ID manually, then submit the UTR
             "pay_mode": "intent" if merchant else "qr", "membership_id": r.membership_id,
