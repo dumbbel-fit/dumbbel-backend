@@ -37,7 +37,7 @@ log = logging.getLogger("dumbbel.whatsapp")
 VARS = {"member_name": "Meghana", "gym_name": "Iron Republic Fitness", "membership_plan": "Monthly",
         "expiry_date": "30 Nov 2026", "gym_phone": "+91 98765 43210", "membership_amount": "₹1,500",
         "amount": "₹1,500", "announcement": "The gym stays open till 11 pm this week", "days_left": "3",
-        "app_link": "https://dumbbel.fit/member"}
+        "app_link": "https://dumbbel.fit/member", "payment_note": "We received your payment of ₹1,500, thank you."}
 BUTTON_EVENTS = {"expiry_reminder", "expired", "payment_due"}
 
 EVENTS: dict[str, dict] = {
@@ -57,11 +57,12 @@ EVENTS: dict[str, dict] = {
     "welcome": {
         "label": "New member welcome", "category": "UTILITY", "button": None, "default_on": True,
         "body": "Welcome to {{gym_name}}, {{member_name}}. Your {{membership_plan}} membership is active until "
-                "{{expiry_date}}. Reach us on {{gym_phone}} for anything you need."},
+                "{{expiry_date}}. {{payment_note}} Get the member app at {{app_link}} and sign in with this mobile "
+                "number to check in, see your visits and renew. Reach us on {{gym_phone}} for anything you need."},
     "renewal_confirmed": {
         "label": "Membership renewed / new plan added", "category": "UTILITY", "button": None, "default_on": True,
         "body": "Thanks {{member_name}}, your {{membership_plan}} membership at {{gym_name}} is confirmed and valid "
-                "until {{expiry_date}}. See you at the gym."},
+                "until {{expiry_date}}. {{payment_note}} See you at the gym."},
     "payment_received": {
         "label": "Payment received", "category": "UTILITY", "button": None, "default_on": True,
         "body": "Hi {{member_name}}, we received your payment of {{amount}} at {{gym_name}}. Thank you. "
@@ -406,15 +407,21 @@ def exchange_code(code: str) -> str:
 
 
 # Default texts we have since improved: a gym still on the old default (never edited) gets the new one.
-OLD_DEFAULTS = {"renewal_confirmed": "Thanks {{member_name}}, your {{membership_plan}} membership at {{gym_name}} is renewed "
-                                     "and valid until {{expiry_date}}. See you at the gym."}
+OLD_DEFAULTS = {"renewal_confirmed": ["Thanks {{member_name}}, your {{membership_plan}} membership at {{gym_name}} is renewed "
+                                      "and valid until {{expiry_date}}. See you at the gym.",
+                                      "Thanks {{member_name}}, your {{membership_plan}} membership at {{gym_name}} is confirmed "
+                                      "and valid until {{expiry_date}}. See you at the gym."],
+                "welcome": ["Welcome to {{gym_name}}, {{member_name}}. Your {{membership_plan}} membership is active until "
+                            "{{expiry_date}}. Reach us on {{gym_phone}} for anything you need."]}
+# A message that already says what was paid: when it goes out, the separate "payment received" one is not sent too.
+PAYMENT_VAR = "payment_note"
 
 
 def ensure_templates(db: Session, gym_id: str) -> list[WaTemplate]:
     have = {t.key: t for t in db.scalars(select(WaTemplate).where(WaTemplate.gym_id == gym_id))}
-    for key, old in OLD_DEFAULTS.items():
+    for key, olds in OLD_DEFAULTS.items():
         t = have.get(key)
-        if t is not None and t.body == old and t.status in ("draft", "ready", "approved") and \
+        if t is not None and t.body in olds and t.status in ("draft", "ready", "approved") and \
                 not db.scalar(select(GymWhatsApp.provider).where(GymWhatsApp.gym_id == gym_id, GymWhatsApp.provider == "cloud")):
             t.body = EVENTS[key]["body"]   # linked (web) numbers send plain text: no WhatsApp re-approval needed
     for key, ev in EVENTS.items():
@@ -546,15 +553,24 @@ def fmt_phone(p: str | None) -> str:
 
 def build_vars(db: Session, gym: Gym, member: GymMember, ms: Membership | None, extra: dict | None = None) -> dict:
     first = (member.display_name or "there").strip().split(" ")[0][:40]
-    amount = None
+    amount = note = None
     if ms is not None:
+        from app.services.rules import membership_due
+        price, left = int(ms.price_paise or 0), membership_due(db, ms)
+        if price <= 0 or (left <= 0 and ms.state != "cancelled"):
+            note = (f"We received your payment of {rupees(price)}, thank you." if price > 0 else "Your plan is all set.")
+        elif left < price:
+            note = f"We received {rupees(price - left)}, and {rupees(left)} is still pending."
+        else:
+            note = f"{rupees(left)} is pending for this plan. You can pay at the front desk."
         paid = db.scalar(select(func.coalesce(func.sum(Payment.amount_paise), 0)).where(
             Payment.membership_id == ms.id, Payment.status == "recorded")) or 0
         due = max(0, (ms.price_paise or 0) - int(paid))
         amount = rupees(due if due > 0 else (ms.price_paise or 0))
     v = {"member_name": first, "gym_name": gym.name, "membership_plan": ms.plan_name if ms else "membership",
          "expiry_date": fmt_date(ms.end_date) if ms else "-", "gym_phone": fmt_phone(gym.phone),
-         "membership_amount": amount or "-", "amount": amount or "-", "app_link": settings.member_app_url}
+         "membership_amount": amount or "-", "amount": amount or "-", "app_link": settings.member_app_url,
+         "payment_note": note or "-"}
     if ms is not None:
         v["days_left"] = str(max(0, (ms.end_date - today_in(gym.timezone)).days))
     v.update({k: x for k, x in (extra or {}).items() if x is not None})
@@ -651,7 +667,7 @@ class _TemplateRace(Exception):
 
 
 def fire(gym_id: str, event: str, member_id: str, membership_id: str | None = None, extra: dict | None = None,
-         dedupe: str | None = None, _try: int = 0):
+         dedupe: str | None = None, _try: int = 0, receipt: tuple[str | None, dict, str] | None = None):
     """Automation trigger used after a business event (runs in its own session; never raises).
     Retried in a fresh session if it lost a race to create a template (dedupe keys stop doubles)."""
     try:
@@ -671,28 +687,46 @@ def fire(gym_id: str, event: str, member_id: str, membership_id: str | None = No
                 return
             ms = db.get(Membership, membership_id) if membership_id else latest_membership(db, member_id)
             m, why = queue_message(db, gym, member, event, ms=ms, dedupe=dedupe, extra=extra, cfg=cfg, offline=not online)
-            if why and why != "duplicate":  # keep the reason, so "why didn't they get it?" has an answer
-                from app.services.audit import audit
-                audit(db, gym_id, None, "whatsapp.not_sent", "member", member_id,
-                      f"WhatsApp “{EVENTS.get(event, {}).get('label', event)}” not sent to {member.display_name}: "
-                      f"{SKIP.get(why, why)}", after={"event": event, "reason": why})
+            _not_sent(db, gym_id, member, event, why)
+            # receipt = (membership_id, extra, dedupe) of a payment made together with this plan. The welcome /
+            # renewal already says what was paid, so the receipt only goes when that message didn't carry it
+            # (switched off, sent earlier, or the gym edited the text and dropped {{payment_note}}).
+            if receipt is not None:
+                carried = m is not None and PAYMENT_VAR in template_vars(db.scalar(select(WaTemplate.body).where(
+                    WaTemplate.gym_id == gym_id, WaTemplate.key == event)) or "")
+                if not carried:
+                    rms = db.get(Membership, receipt[0]) if receipt[0] else ms
+                    r, rwhy = queue_message(db, gym, member, "payment_received", ms=rms, dedupe=receipt[2],
+                                            extra=receipt[1], cfg=cfg, offline=not online)
+                    _not_sent(db, gym_id, member, "payment_received", rwhy)
+                    m = m or r
         if m is not None and online:
             from app.services.jobs import enqueue
             enqueue("wa.send_now", process_queue)   # don't wait for the next sender tick
     except Exception as e:  # an automation must never break the action that triggered it
         if _try < 3 and isinstance(e, (_TemplateRace, IntegrityError, OperationalError)):
             time.sleep(0.4 * (_try + 1))
-            return fire(gym_id, event, member_id, membership_id, extra, dedupe, _try + 1)
+            return fire(gym_id, event, member_id, membership_id, extra, dedupe, _try + 1, receipt)
         log.warning("whatsapp trigger %s failed: %s", event, type(e).__name__)
 
 
+def _not_sent(db: Session, gym_id: str, member: GymMember, event: str, why: str | None):
+    if why and why != "duplicate":  # keep the reason, so "why didn't they get it?" has an answer
+        from app.services.audit import audit
+        audit(db, gym_id, None, "whatsapp.not_sent", "member", member.id,
+              f"WhatsApp “{EVENTS.get(event, {}).get('label', event)}” not sent to {member.display_name}: "
+              f"{SKIP.get(why, why)}", after={"event": event, "reason": why})
+
+
 def fire_later(gym_id: str, event: str, member_id: str, membership_id: str | None = None, extra: dict | None = None,
-               dedupe: str | None = None):
+               dedupe: str | None = None, receipt: tuple[str | None, dict, str] | None = None):
+    """receipt: a payment made with this plan (membership_id, extra, dedupe). Folded into the welcome / renewal
+    message when that one says what was paid; sent as its own "payment received" message otherwise."""
     from app.services.jobs import enqueue
 
     def run():
         time.sleep(1.5)  # let the request that triggered this commit first
-        fire(gym_id, event, member_id, membership_id, extra, dedupe)
+        fire(gym_id, event, member_id, membership_id, extra, dedupe, receipt=receipt)
     enqueue("wa.trigger", run)
 
 

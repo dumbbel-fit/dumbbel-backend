@@ -73,7 +73,11 @@ def events(member_id, settle=3.0, limit=12.0):
 m = chk("new member with plan + payment", c.post(f"{B}/gyms/{G}/members", headers=H(T, True), json={
     "name": "Ravi", "phone": rnd(), "membership": {"plan_id": P}, "payment": {"amount_paise": 100000, "method": "cash"}}), 201)
 MID, MS = m["member"]["id"], (m.get("membership") or {}).get("id")
-expect("welcome + receipt (go-live is banned)", events(MID), ["payment_received", "welcome"])
+# one message: the welcome says what was paid and has the member app link; no separate receipt (go-live is banned)
+expect("welcome only, receipt folded in", events(MID), ["welcome"])
+with engine.connect() as cn:
+    wb = cn.execute(text("SELECT body FROM wa_messages WHERE gym_id=:g AND member_id=:m AND event='welcome'"), {"g": G, "m": MID}).scalar() or ""
+expect("welcome has the payment and the app link", ("₹1,000" in wb, "dumbbel.fit/member" in wb), (True, True))
 
 chk("cancel", c.post(f"{B}/memberships/{MS}/cancel", headers=H(T), json={"reason": "Moving away"}))
 expect("cancelled message", "membership_cancelled" in events(MID), True)
@@ -82,7 +86,7 @@ n = chk("new plan after the cancel, with payment", c.post(f"{B}/gyms/{G}/members
     "plan_id": P, "payment": {"amount_paise": 100000, "method": "upi", "reference": rnd() + "12"}}), 201)
 ev = events(MID)
 expect("returning member gets 'membership confirmed' (not a skipped welcome)", ev.count("renewal_confirmed"), 1)
-expect("and a second receipt", ev.count("payment_received"), 2)
+expect("and no separate receipt (the confirmation says what was paid)", ev.count("payment_received"), 0)
 expect("still only one welcome", ev.count("welcome"), 1)
 MS2 = n["membership"]["id"]
 

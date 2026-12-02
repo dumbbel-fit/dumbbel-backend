@@ -117,6 +117,23 @@ def get_whatsapp(ctx: GymCtx = Depends(perm_ctx(VIEW)), db: Session = Depends(ge
     return out
 
 
+@router.get("/gyms/{gymId}/whatsapp/alert", summary="Is WhatsApp down? (for the dashboard's urgent banner)",
+            description="`down: true` when this gym linked WhatsApp before and it is not connected now. `waiting` is how "
+                        "many messages are held and go out by themselves if it is linked again within 24 hours.")
+def whatsapp_alert(ctx: GymCtx = Depends(perm_ctx(VIEW)), db: Session = Depends(get_db)):
+    cfg = wa.get_config(db, ctx.gym.id)
+    down = bool(cfg and cfg.connected_at and not wa.is_connected(cfg))
+    waiting = 0
+    if down:
+        waiting = db.scalar(select(func.count()).select_from(WaMessage).where(
+            WaMessage.gym_id == ctx.gym.id, WaMessage.status.in_(("cancelled", "failed")), WaMessage.trigger == "auto",
+            WaMessage.error_code.in_(wa.WAITING_CODES),
+            WaMessage.created_at >= utcnow() - timedelta(hours=wa.WAITING_HOURS))) or 0
+    return {"down": down, "status": cfg.status if cfg else "disconnected", "never_linked": not (cfg and cfg.connected_at),
+            "reconnecting": bool(cfg and cfg.status == "connected" and cfg.link_lost_at),
+            "last_error": cfg.last_error if down else None, "waiting": int(waiting), "can_manage": ctx.has(MANAGE)}
+
+
 class ConnectIn(BaseModel):
     waba_id: str = Field(..., pattern=r"^\d{5,25}$", description="WhatsApp Business Account ID")
     phone_number_id: str = Field(..., pattern=r"^\d{5,25}$")

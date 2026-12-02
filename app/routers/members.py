@@ -272,10 +272,11 @@ def create_member(body: MemberCreate, ctx: GymCtx = Depends(perm_ctx("members.ed
     from app.services.whatsapp import fire_later
     # straight away, once per member ever: "your gym is on DUMBBEL.fit" with the app link
     fire_later(gym.id, "gym_live", member.id, ms.id if ms else None, dedupe=f"live:{member.id}")
-    if ms:
-        fire_later(gym.id, "welcome", member.id, ms.id, dedupe=f"welcome:{member.id}")
-        if pay:
-            fire_later(gym.id, "payment_received", member.id, ms.id, {"amount": rupees(pay.amount_paise)}, f"paid:{pay.id}")
+    if ms:  # one message: welcome + what they paid + the member app link
+        fire_later(gym.id, "welcome", member.id, ms.id, dedupe=f"welcome:{member.id}",
+                   receipt=(ms.id, {"amount": rupees(pay.amount_paise)}, f"paid:{pay.id}") if pay else None)
+    elif pay:
+        fire_later(gym.id, "payment_received", member.id, None, {"amount": rupees(pay.amount_paise)}, f"paid:{pay.id}")
     return resp
 
 
@@ -509,12 +510,11 @@ def assign_membership(memberId: str, body: MembershipCreate, ctx: GymCtx = Depen
     resp = idem.respond(201, out)
     from app.services.whatsapp import fire_later
     fire_later(gym.id, "gym_live", m.id, ms.id, dedupe=f"live:{m.id}")  # skipped if this member already had it
+    rc = (ms.id, {"amount": rupees(pay.amount_paise)}, f"paid:{pay.id}") if pay else None
     if ever_had:
-        fire_later(gym.id, "renewal_confirmed", m.id, ms.id, dedupe=f"renewed:{ms.id}")
+        fire_later(gym.id, "renewal_confirmed", m.id, ms.id, dedupe=f"renewed:{ms.id}", receipt=rc)
     else:
-        fire_later(gym.id, "welcome", m.id, ms.id, dedupe=f"welcome:{m.id}")
-    if pay:
-        fire_later(gym.id, "payment_received", m.id, ms.id, {"amount": rupees(pay.amount_paise)}, f"paid:{pay.id}")
+        fire_later(gym.id, "welcome", m.id, ms.id, dedupe=f"welcome:{m.id}", receipt=rc)
     return resp
 
 
@@ -638,12 +638,11 @@ def assign_together(body: TogetherIn, ctx: GymCtx = Depends(perm_ctx("membership
     from app.services.whatsapp import fire_later
     for m, ms, pay, ever_had in rows:
         fire_later(gym.id, "gym_live", m.id, ms.id, dedupe=f"live:{m.id}")
+        rc = (ms.id, {"amount": rupees(pay.amount_paise)}, f"paid:{pay.id}") if pay else None
         if ever_had:
-            fire_later(gym.id, "renewal_confirmed", m.id, ms.id, dedupe=f"renewed:{ms.id}")
+            fire_later(gym.id, "renewal_confirmed", m.id, ms.id, dedupe=f"renewed:{ms.id}", receipt=rc)
         else:
-            fire_later(gym.id, "welcome", m.id, ms.id, dedupe=f"welcome:{m.id}")
-        if pay:
-            fire_later(gym.id, "payment_received", m.id, ms.id, {"amount": rupees(pay.amount_paise)}, f"paid:{pay.id}")
+            fire_later(gym.id, "welcome", m.id, ms.id, dedupe=f"welcome:{m.id}", receipt=rc)
     return resp
 
 
