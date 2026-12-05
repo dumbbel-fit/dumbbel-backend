@@ -12,7 +12,7 @@ from app.db import get_db
 from app.deps import current_user, platform_admin
 from app.errors import ApiError, validation
 from app.models import Gym, GymDocument, GymMember, GymStaff, Session as DbSession, User
-from app.schemas import AdminIn, ChangePhoneIn, PresignIn, ReasonIn
+from app.schemas import AdminIn, ChangePhoneIn, PresignIn, ReasonIn, StaffCreate
 from app.services import storage
 from app.services.audit import audit
 from app.services.core import ser_gym, ser_user
@@ -149,6 +149,47 @@ def set_test_gym(id: str, body: TestFlagIn, admin: User = Depends(platform_admin
               {"is_test": not body.is_test}, {"is_test": body.is_test})
         db.commit()
     return _gym_out(db, g, docs=True)
+
+
+# ---------------- staff from the console ----------------
+@router.get("/gyms/{id}/staff", summary="A gym's owner and staff (console)")
+def console_staff(id: str, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.routers.staff import ser_staff
+    if not db.get(Gym, id):
+        raise ApiError(404, "NOT_FOUND", "That gym wasn’t found.")
+    rows = db.execute(select(GymStaff, User).join(User, User.id == GymStaff.user_id)
+                      .where(GymStaff.gym_id == id).order_by(GymStaff.role, GymStaff.created_at)).all()
+    return {"items": [ser_staff(st, u) for st, u in rows]}
+
+
+@router.post("/gyms/{id}/staff", status_code=201, summary="Add a person as staff to a gym (console)",
+             description="Same as the owner's Staff → Add: name, phone, role (manager · receptionist · trainer · staff) "
+                         "and whether they can take payments. No SMS is sent; they log in to the Admin app with this "
+                         "number and are linked automatically. The gym's activity log shows it was added by DUMBBEL "
+                         "support. 409 ALREADY_STAFF.")
+def console_add_staff(id: str, body: StaffCreate, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.routers.staff import create_staff, ser_staff
+    g = db.get(Gym, id)
+    if not g:
+        raise ApiError(404, "NOT_FOUND", "That gym wasn’t found.")
+    body.branch_ids = None
+    st, u = create_staff(db, g, admin.id, body, via=" (by DUMBBEL support)")
+    db.commit()
+    return ser_staff(st, u)
+
+
+@router.delete("/gyms/{id}/staff/{staffId}", status_code=204, summary="Remove a staff member from a gym (console)")
+def console_remove_staff(id: str, staffId: str, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.routers.staff import deactivate_staff
+    g = db.get(Gym, id)
+    st = db.get(GymStaff, staffId)
+    if not g or not st or st.gym_id != id:
+        raise ApiError(404, "NOT_FOUND", "That staff member wasn’t found.")
+    if st.role == "owner":
+        raise ApiError(403, "FORBIDDEN", "The owner can’t be removed here.")
+    deactivate_staff(db, g, admin.id, st, via=" (by DUMBBEL support)")
+    db.commit()
+    return Response(status_code=204)
 
 
 class DemoIn(BaseModel):

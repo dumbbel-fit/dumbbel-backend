@@ -80,13 +80,21 @@ def list_staff(ctx: GymCtx = Depends(perm_ctx("staff.manage")), db: Session = De
                          "Roles: manager · receptionist · trainer · staff (see GET /roles). `permissions` overrides the "
                          "preset. `branch_ids` adds access to other branches of the same business. 409 ALREADY_STAFF.")
 def add_staff(body: StaffCreate, ctx: GymCtx = Depends(perm_ctx("staff.manage")), db: Session = Depends(get_db)):
+    st, user = create_staff(db, ctx.gym, ctx.user.id, body)
+    db.commit()
+    return ser_staff(st, user)
+
+
+def create_staff(db: Session, gym: Gym, actor_id: str, body: StaffCreate, via: str = "") -> tuple[GymStaff, User]:
+    """Add (or re-add) a person as staff of `gym`; shared by the owner's Staff screen and the DUMBBEL console.
+    Doesn't commit."""
     _validate_perms(body.permissions)
     phone = normalize_phone(body.phone)
     user, _ = get_or_create_user(db, phone, body.name.strip())
-    gym_ids = [ctx.gym.id]
+    gym_ids = [gym.id]
     for bid in body.branch_ids or []:
         g2 = db.get(Gym, bid)
-        if not g2 or not ctx.gym.org_id or g2.org_id != ctx.gym.org_id:
+        if not g2 or not gym.org_id or g2.org_id != gym.org_id:
             raise validation({"branch_ids": "Only branches of this business can be added."})
         if bid not in gym_ids:
             gym_ids.append(bid)
@@ -95,23 +103,32 @@ def add_staff(body: StaffCreate, ctx: GymCtx = Depends(perm_ctx("staff.manage"))
     for gid in gym_ids:
         st = db.scalar(select(GymStaff).where(GymStaff.gym_id == gid, GymStaff.user_id == user.id))
         if st and st.status != "deactivated":
-            if gid == ctx.gym.id:
-                raise ApiError(409, "ALREADY_STAFF")
+            if gid == gym.id:
+                raise ApiError(409, "ALREADY_STAFF", "This person is already staff at this gym." if st.role != "owner"
+                               else "This number is the gym owner's.")
             continue
         if st:
-            st.status, st.invited_by, st.invited_at, st.deactivated_at = "invited", ctx.user.id, now, None
+            st.status, st.invited_by, st.invited_at, st.deactivated_at = "invited", actor_id, now, None
         else:
-            st = GymStaff(gym_id=gid, user_id=user.id, role="staff", status="invited", invited_by=ctx.user.id,
+            st = GymStaff(gym_id=gid, user_id=user.id, role="staff", status="invited", invited_by=actor_id,
                           invited_at=now)
             db.add(st)
         st.staff_role, st.permissions, st.can_record_payments = body.staff_role, body.permissions, body.can_record_payments
         db.flush()
-        if gid == ctx.gym.id:
+        if gid == gym.id:
             main = st
-    audit(db, ctx.gym.id, ctx.user.id, "staff.add", "staff", main.id,
-          f"Added {user.name or phone} as {body.staff_role}" + (f" (+{len(gym_ids) - 1} branches)" if len(gym_ids) > 1 else ""))
-    db.commit()
-    return ser_staff(main, user)
+    audit(db, gym.id, actor_id, "staff.add", "staff", main.id,
+          f"Added {user.name or phone} as {body.staff_role}" + (f" (+{len(gym_ids) - 1} branches)" if len(gym_ids) > 1 else "") + via)
+    return main, user
+
+
+def deactivate_staff(db: Session, gym: Gym, actor_id: str, st: GymStaff, via: str = ""):
+    """Remove a (non-owner) staff member: deactivate and sign them out of the Admin app. Doesn't commit."""
+    u = db.get(User, st.user_id)
+    st.status, st.deactivated_at = "deactivated", utcnow()
+    db.flush()
+    _revoke_admin_sessions(db, u.id)
+    audit(db, gym.id, actor_id, "staff.remove", "staff", st.id, f"Removed {u.name or u.phone} from staff" + via)
 
 
 def _get_staff(db: Session, ctx: GymCtx, staff_id: str) -> tuple[GymStaff, User]:
@@ -188,10 +205,7 @@ def patch_staff(staffId: str, body: StaffPatch, ctx: GymCtx = Depends(perm_ctx("
 @router.delete("/gyms/{gymId}/staff/{staffId}", status_code=204, summary="Remove staff (deactivate + revoke sessions)")
 def remove_staff(staffId: str, ctx: GymCtx = Depends(perm_ctx("staff.manage")), db: Session = Depends(get_db)):
     st, u = _get_staff(db, ctx, staffId)
-    st.status, st.deactivated_at = "deactivated", utcnow()
-    db.flush()
-    _revoke_admin_sessions(db, u.id)
-    audit(db, ctx.gym.id, ctx.user.id, "staff.remove", "staff", st.id, f"Removed {u.name or u.phone} from staff")
+    deactivate_staff(db, ctx.gym, ctx.user.id, st)
     db.commit()
     return Response(status_code=204)
 

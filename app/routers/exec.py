@@ -422,7 +422,7 @@ def analytics_gym(gymId: str, rng: Range = Query("30d", alias="range"), admin: U
     status_mix = rows(db, """SELECT CASE WHEN suspended_at IS NOT NULL AND end_date >= :td THEN 'suspended' WHEN state='frozen' THEN 'frozen'
                              WHEN start_date > :td THEN 'upcoming' WHEN end_date < :td THEN 'expired' ELSE 'active' END st, COUNT(*) n
                              FROM memberships WHERE gym_id=:g AND state<>'cancelled' GROUP BY st""", **P)
-    staff = rows(db, """SELECT u.name, u.phone, s.role, s.staff_role, s.status, u.last_login_at FROM gym_staff s JOIN users u ON u.id=s.user_id
+    staff = rows(db, """SELECT s.id, u.name, u.phone, s.role, s.staff_role, s.status, s.can_record_payments, u.last_login_at FROM gym_staff s JOIN users u ON u.id=s.user_id
                         WHERE s.gym_id=:g ORDER BY s.role, u.name""", **P)
     for s in staff:
         s["last_login_at"] = iso(s["last_login_at"].replace(tzinfo=timezone.utc)) if s["last_login_at"] else None
