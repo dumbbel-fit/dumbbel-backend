@@ -150,6 +150,8 @@ def process_checkin(db: Session, ctx, method: str, *, token: str | None = None,
     member.best_streak = max(member.best_streak or 0, best)
     extra["streak"] = cur
     out = finish("success")
+    from app.services.pingme import on_checkin   # PingMe Live Floor: opted-in members only, never blocks a check-in
+    on_checkin(db, member, gym, now)
     try:  # engagement: XP / level / newly earned badges for the celebration screen
         from app.services.progress import sync_badges
         u = db.get(User, member.user_id)

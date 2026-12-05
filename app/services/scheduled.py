@@ -8,7 +8,7 @@ from datetime import timedelta
 from sqlalchemy import delete, func, select, update
 
 from app.db import session_scope
-from app.models import (Checkin, Gym, GymMember, GymStaff, IdempotencyKey, Import, Invite, Membership,
+from app.models import (Checkin, StepDay, Gym, GymMember, GymStaff, IdempotencyKey, Import, Invite, Membership,
                         MembershipFreeze, OtpCode, Payment, Session as DbSession, User)
 from app.services.cache import cache
 from app.services.core import gym_settings
@@ -139,7 +139,9 @@ def account_deletion():
                 continue
             u.phone = f"deleted:{u.id}"
             u.name, u.email, u.dob, u.gender, u.photo_url = "Deleted user", None, None, None, None
+            u.fitness_profile = None  # height, weight, goals: health data goes with the account
             u.deleted_at = utcnow()
+            db.execute(delete(StepDay).where(StepDay.user_id == u.id))
             db.execute(update(GymMember).where(GymMember.user_id == u.id)
                        .values(display_name="Deleted member", emergency_contact=None, notes=None))
             db.execute(update(Invite).where(

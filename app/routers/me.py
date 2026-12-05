@@ -53,6 +53,10 @@ def delete_me(user: User = Depends(current_user), db: Session = Depends(get_db))
                        "You’re still staff at a gym. Ask the owner to remove you first.")
     now = utcnow()
     user.deletion_requested_at = now
+    if user.pingme_opted_in_at:   # deleting the account also stops PingMe sharing at once
+        user.pingme_opted_in_at = None
+        from app.services.pingme import opted_out
+        opted_out(user)
     db.execute(update(DbSession).where(DbSession.user_id == user.id, DbSession.revoked_at.is_(None))
                .values(revoked_at=now))
     db.commit()

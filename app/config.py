@@ -92,6 +92,10 @@ class Settings(BaseSettings):
     renew_url_base: str = "https://dumbbel.fit/renew"
     member_app_url: str = "https://dumbbel.fit/member"  # link in the "your gym is on DUMBBEL.fit" message
     renew_token_days: int = 14
+    # PingMe (separate messaging app): Live Floor + verified gym identity. Off until PINGME_URL and PINGME_SECRET are set.
+    pingme_url: str | None = None                # e.g. https://pingme.app — members are sent to {url}/sso?token=…
+    pingme_secret: str | None = None             # shared secret: signs login tokens + check-in events, and is PingMe's API key here
+    pingme_webhook_url: str | None = None        # where check-in / opt-out events are POSTed (optional)
     wa_send_per_sec: int = 8
     # WhatsApp via QR linking (Evolution API + Baileys) — free, no Meta setup. Leave URL empty to hide the option.
     evolution_api_url: str | None = None         # e.g. http://10.128.0.5:8080 (private) or https://wa.example.com

@@ -72,6 +72,7 @@ class User(Base):
     first_login_at = mapped_column(TS, nullable=True)
     last_login_at = mapped_column(TS, nullable=True)
     is_platform_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    pingme_opted_in_at = mapped_column(TS, nullable=True)  # agreed to share name, photo and gym presence with PingMe
     deletion_requested_at = mapped_column(TS, nullable=True)
     deleted_at = mapped_column(TS, nullable=True)
     created_at = created()
@@ -855,3 +856,20 @@ class WorkoutPlan(Base):
     created_at = created()
     updated_at = updated()
     __table_args__ = (UniqueConstraint("user_id", "week_start", name="uq_workout_week"),)
+
+
+class StepDay(Base):
+    """Steps a member walked on one day (India time), as counted by their phone (Health Connect on Android, Apple
+    Health on iPhone, or the web app's motion sensor). The phone sends its running totals for the day; we keep the
+    highest numbers seen, so a late or repeated sync never lowers them."""
+    __tablename__ = "step_days"
+    id: Mapped[str] = pk()
+    user_id: Mapped[str] = fk("users.id", index=True)
+    day = mapped_column(Date, nullable=False)
+    steps: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    source: Mapped[str] = mapped_column(String(16), nullable=False, default="web")  # web · android · ios · manual
+    calories = mapped_column(Integer, nullable=True)    # active kcal from Health Connect / HealthKit; null = we estimate
+    distance_m = mapped_column(Integer, nullable=True)  # metres from the phone; null = we estimate
+    created_at = created()
+    updated_at = updated()
+    __table_args__ = (UniqueConstraint("user_id", "day", name="uq_step_day"),)
