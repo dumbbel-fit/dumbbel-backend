@@ -151,6 +151,58 @@ def set_test_gym(id: str, body: TestFlagIn, admin: User = Depends(platform_admin
     return _gym_out(db, g, docs=True)
 
 
+class DemoIn(BaseModel):
+    members: int = Field(80, ge=10, le=300, description="How many demo members to add")
+
+
+def _test_gym(db: Session, id: str) -> Gym:
+    g = db.get(Gym, id)
+    if not g:
+        raise ApiError(404, "NOT_FOUND", "That gym wasn’t found.")
+    if not g.is_test:
+        raise ApiError(409, "NOT_TEST_GYM", "Demo data can only be used in a gym marked as a test gym.")
+    return g
+
+
+@router.get("/gyms/{id}/demo-data", summary="How much demo data a test gym has")
+def demo_status(id: str, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.services import demo_data
+    g = db.get(Gym, id)
+    if not g:
+        raise ApiError(404, "NOT_FOUND", "That gym wasn’t found.")
+    return demo_data.summary(db, g)
+
+
+@router.post("/gyms/{id}/demo-data", summary="Fill a TEST gym with realistic demo data",
+             description="Test gyms only (409 NOT_TEST_GYM otherwise; 409 DEMO_EXISTS if it already has some). Adds "
+                         "members in every situation (active, part-paid, expiring, expired, frozen, cancelled, "
+                         "starting soon, no plan), their memberships and renewals, payments with receipts, money paid "
+                         "in advance, freezes, notes, personal training, 10 weeks of check-ins and member-app steps. "
+                         "Demo phone numbers start with +91 5 (never a real person) and WhatsApp is off for them, so "
+                         "nothing is sent. Remove it all with DELETE.")
+def demo_add(id: str, body: DemoIn, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.services import demo_data
+    g = _test_gym(db, id)
+    out = demo_data.seed(db, g, admin, members=body.members)
+    audit(db, g.id, admin.id, "gym.demo_add", "gym", g.id, f"Added demo data to {g.name} ({out['members']} members)",
+          None, {k: out[k] for k in ("members", "memberships", "payments", "checkins")})
+    db.commit()
+    from app.services.cache import cache
+    cache.delete(f"gymavg:{g.id}")
+    return out
+
+
+@router.delete("/gyms/{id}/demo-data", summary="Remove all demo data from a TEST gym (real members untouched)")
+def demo_remove(id: str, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.services import demo_data
+    g = _test_gym(db, id)
+    out = demo_data.remove(db, g)
+    audit(db, g.id, admin.id, "gym.demo_remove", "gym", g.id, f"Removed demo data from {g.name} ({out['removed_members']} members)",
+          None, out.get("rows"))
+    db.commit()
+    return out
+
+
 @router.post("/users/{id}/change-phone", response_model=UserWrapOut, summary="Support-only phone change (revokes sessions)")
 def change_phone(id: str, body: ChangePhoneIn, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
     u = db.get(User, id)
