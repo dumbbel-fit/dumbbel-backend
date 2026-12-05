@@ -354,6 +354,20 @@ SORTS = {"gmv": lambda r: -r["gmv"], "checkins": lambda r: -r["checkins"], "memb
          "name": lambda r: (r["name"] or "").lower()}
 
 
+@router.get("/usage", summary="How often gyms use DUMBBEL: daily / weekly / monthly active gyms, frequency, trend, retention, features",
+            description="A gym is active on a day when its staff did something in DUMBBEL or its members checked in. "
+                        "Live (approved, non-test) gyms only. Cached 10 minutes.")
+def usage(admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.services.usage import gym_usage
+    key = f"exec:usage:{testgyms.cache_tag(db)}"
+    hit = cache.get(key)
+    if hit:
+        return json.loads(hit)
+    out = gym_usage(db)
+    cache.set(key, json.dumps(out), ex=600)
+    return out
+
+
 @router.get("/analytics/gyms", summary="Every gym's performance: members, check-ins, GMV, adoption, health score + flags")
 def analytics_gyms(rng: Range = Query("30d", alias="range"), sort: Literal["gmv", "checkins", "members", "health", "adoption", "newest", "name"] = "gmv",
                    status: Literal["pending", "active", "rejected", "suspended"] | None = None, q: str | None = None,

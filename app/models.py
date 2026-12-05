@@ -437,7 +437,8 @@ class AuditLog(Base):
     at = mapped_column(TS, server_default=func.now(6), nullable=False)
     created_at = created()
     __table_args__ = (Index("ix_audit_gym_id", "gym_id", "id"),
-                      Index("ix_audit_actor", "gym_id", "actor_user_id", "id"))
+                      Index("ix_audit_actor", "gym_id", "actor_user_id", "id"),
+                      Index("ix_audit_at", "at", "gym_id", "actor_user_id"))  # console usage: activity by day
 
 
 class DeviceToken(Base):
