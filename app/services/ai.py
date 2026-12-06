@@ -22,11 +22,12 @@ def enabled() -> bool:
     return bool(settings.groq_api_key)
 
 
-def chat(messages: list[dict], *, json_mode: bool = False, max_tokens: int = 700, temperature: float = 0.4) -> str:
-    """Returns the assistant text. Tries the primary model, then the fallback. Raises AiUnavailable."""
+def chat(messages: list[dict], *, json_mode: bool = False, max_tokens: int = 700, temperature: float = 0.4,
+         models: list[str] | None = None) -> str:
+    """Returns the assistant text. Tries the primary model, then the fallback (or `models` in order). Raises AiUnavailable."""
     if not settings.groq_api_key:
         raise AiUnavailable("AI isn’t configured (GROQ_API_KEY).")
-    models = [settings.groq_model or DEFAULT_MODEL, settings.groq_fallback_model]
+    models = models or [settings.groq_model or DEFAULT_MODEL, settings.groq_fallback_model]
     last = None
     for model in dict.fromkeys(m for m in models if m):
         body = {"model": model, "messages": messages, "temperature": temperature,

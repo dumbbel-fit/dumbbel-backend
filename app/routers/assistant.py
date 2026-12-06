@@ -12,7 +12,7 @@ import re
 import time
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -396,6 +396,51 @@ def ask(body: AskIn, ctx: GymCtx = Depends(perm_ctx("payments.view")), db: Sessi
     follow = [f for f in follow if f.lower().rstrip("?") != asked][:3]
     return {"id": log.id, "answer": shown, "ms": ms, "quick": provider == "numbers", "source": provider,
             "follow_ups": follow, "links": [{"label": l, "to": t} for l, t in links], "tables": tables}
+
+
+class CommandIn(BaseModel):
+    text: str = Field(..., min_length=1, max_length=400)
+
+
+def _voice_log(db, ctx, heard: str, intent: dict, provider: str, ms: int):
+    db.add(AssistantLog(gym_id=ctx.gym.id, user_id=ctx.user.id, question=("🎤 " + heard)[:600],
+                        answer=(intent.get("label") or intent.get("question") or "(not understood)")[:4000],
+                        topic="voice", provider=provider, ms=ms))
+    db.commit()
+
+
+@router.post("/gyms/{gymId}/assistant/voice", summary="Voice command in any Indian language → what to open (nothing is spoken back)",
+             description="Multipart: `audio` (webm/ogg/mp4/m4a/wav, up to 6 MB ≈ 15–30 s) and optional `lang` "
+                         "(auto · te · hi · ta · kn · ml · mr · bn · gu · pa · en). Returns the transcript and the intent: "
+                         "`type` action (open `to`: a page or `action:<form>`), ask (send `question` to Ask DUMBBEL) or "
+                         "unknown. Audio is transcribed and dropped, never stored. 503 VOICE_UNAVAILABLE if not set up.")
+def voice(audio: UploadFile = File(...), lang: str = Form("auto"), ctx: GymCtx = Depends(perm_ctx("members.view")),
+          db: Session = Depends(get_db)):
+    from app.services.voice import transcribe, understand
+    rate_limit(f"voice:{ctx.user.id}", 80, 3600)
+    blob = audio.file.read(6 * 1024 * 1024 + 1)
+    if len(blob) > 6 * 1024 * 1024:
+        raise ApiError(413, "TOO_LARGE", "That recording is too long. Keep it under 30 seconds.")
+    if len(blob) < 800:
+        raise ApiError(422, "TOO_SHORT", "I didn’t catch anything. Hold the mic and speak a little longer.")
+    t0 = time.perf_counter()
+    try:
+        heard = transcribe(blob, audio.filename or "voice.webm", audio.content_type or "audio/webm", lang)
+    except ai.AiUnavailable as e:
+        raise ApiError(503, "VOICE_UNAVAILABLE", "Voice isn’t available right now. Please type instead.", {"reason": str(e)[:200]})
+    intent = understand(heard) if heard else {"type": "unknown"}
+    _voice_log(db, ctx, heard or "(silence)", intent, intent.get("by") or "none", int((time.perf_counter() - t0) * 1000))
+    return {"transcript": heard, "intent": intent}
+
+
+@router.post("/gyms/{gymId}/assistant/command", summary="Typed (or browser-transcribed) command → what to open")
+def command(body: CommandIn, ctx: GymCtx = Depends(perm_ctx("members.view")), db: Session = Depends(get_db)):
+    from app.services.voice import understand
+    rate_limit(f"voice:{ctx.user.id}", 80, 3600)
+    t0 = time.perf_counter()
+    intent = understand(body.text)
+    _voice_log(db, ctx, body.text, intent, intent.get("by") or "none", int((time.perf_counter() - t0) * 1000))
+    return {"transcript": body.text, "intent": intent}
 
 
 @router.get("/gyms/{gymId}/assistant", summary="Ask DUMBBEL: is it on, and suggested questions")
