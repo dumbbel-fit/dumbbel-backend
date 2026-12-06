@@ -55,5 +55,20 @@ u2 = usage()
 expect("test gym left out", (u2["live_gyms"], u2["active_today"]), (u1["live_gyms"] - 1, before))
 expect("shape", all(k in u2 for k in ("frequency", "weeks", "daily", "retention", "features", "quiet")), True)
 expect("12 weeks, 30 days", (len(u2["weeks"]), len(u2["daily"])), (12, 30))
+# row level and workouts
+from app.services.usage import gym_usage_rows, gym_usage_detail  # noqa: E402
+from app.services.workout_stats import workout_stats  # noqa: E402
+db = SessionLocal()
+try:
+    rows_ = gym_usage_rows(db)
+    expect("row-level: every live gym has a row", rows_["count"], u2["live_gyms"])
+    expect("row-level: 28-day strip per gym", all(len(r["strip"]) == 28 for r in rows_["gyms"]), True)
+    det = gym_usage_detail(db, rows_["gyms"][0]["id"], 30) if rows_["gyms"] else {"days": [None] * 30}
+    expect("day-by-day: 30 rows", len(det["days"]), 30)
+    w = workout_stats(db)
+    expect("workouts: shape", all(k in w for k in ("members_with_plan", "weeks", "goals", "gyms", "this_week")), True)
+    expect("workouts: 12 weeks, 30 days", (len(w["weeks"]), len(w["daily"])), (12, 30))
+finally:
+    db.close()
 print("\nFAILS:", fails or "none")
 sys.exit(1 if fails else 0)

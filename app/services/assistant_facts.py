@@ -1,0 +1,231 @@
+"""Extra context for Ask DUMBBEL (all counts and ₹ totals — never member names), member lists answered locally,
+and the follow-ups / dashboard links shown under each answer."""
+import re
+from collections import Counter
+from datetime import timedelta
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from app.services.rules import LIVE, load_states
+from app.utils import local_midnight_utc, rupees, today_in, utcnow
+
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+def _hour(h: int) -> str:
+    return f"{(h % 12) or 12} {'am' if h < 12 else 'pm'}"
+
+
+def more_facts(db: Session, gym) -> dict:
+    """A fuller picture of the gym for the AI: today, the last 6 months, plans, payments, visits, app, staff, automation."""
+    g, tz = gym.id, gym.timezone
+    td = today_in(tz)
+    now = utcnow()
+    q = lambda sql, **p: db.execute(text(sql), {"g": g, **p}).all()  # noqa: E731
+    one = lambda sql, **p: db.execute(text(sql), {"g": g, **p}).scalar()  # noqa: E731
+    day0 = local_midnight_utc(td, tz)
+    m0 = local_midnight_utc(td.replace(day=1), tz)
+
+    ids = [r[0] for r in q("SELECT id FROM gym_members WHERE gym_id=:g AND status='active'")]
+    states = load_states(db, gym, ids) if ids else {}
+    st = Counter(s.status if s.current else "no_plan" for s in states.values())
+    status = {"members_on_books": len(ids), "with_live_plan": sum(st[k] for k in LIVE), "active": st["active"],
+              "plan_ends_within_7_days": st["expiring"], "expired_not_renewed": st["expired"], "frozen": st["frozen"],
+              "paused_access": st["suspended"], "starts_soon": st["upcoming"], "no_plan": st["no_plan"],
+              "members_with_dues": sum(1 for s in states.values() if s.due_paise > 0),
+              "dues_total": rupees(sum(s.due_paise for s in states.values())),
+              "advance_money_held": rupees(sum(s.credit_paise for s in states.values()))}
+
+    today = {"collected_today": rupees(int(one("SELECT COALESCE(SUM(amount_paise),0) FROM payments WHERE gym_id=:g AND status='recorded' AND paid_at >= :s", s=day0) or 0)),
+             "payments_today": int(one("SELECT COUNT(*) FROM payments WHERE gym_id=:g AND status='recorded' AND paid_at >= :s", s=day0) or 0),
+             "members_checked_in_today": int(one("SELECT COUNT(DISTINCT member_id) FROM checkins WHERE gym_id=:g AND local_date=:d AND result='success'", d=td) or 0),
+             "inside_now_last_90_min": int(one("SELECT COUNT(DISTINCT member_id) FROM checkins WHERE gym_id=:g AND result='success' AND at >= :s",
+                                               s=now - timedelta(minutes=90)) or 0),
+             "stopped_at_door_today": int(one("SELECT COUNT(*) FROM checkins WHERE gym_id=:g AND local_date=:d AND result NOT IN ('success','duplicate')", d=td) or 0),
+             "collected_this_month": rupees(int(one("SELECT COALESCE(SUM(amount_paise),0) FROM payments WHERE gym_id=:g AND status='recorded' AND paid_at >= :s", s=m0) or 0))}
+
+    months = []
+    for k in range(5, -1, -1):
+        y, mo = td.year, td.month - k
+        while mo < 1:
+            y, mo = y - 1, mo + 12
+        a = td.replace(year=y, month=mo, day=1)
+        b = (a.replace(day=28) + timedelta(days=4)).replace(day=1)
+        sa, sb = local_midnight_utc(a, tz), local_midnight_utc(b, tz)
+        months.append({"month": a.strftime("%b %Y") + (" (so far)" if k == 0 else ""),
+                       "collected": rupees(int(one("SELECT COALESCE(SUM(amount_paise),0) FROM payments WHERE gym_id=:g AND status='recorded' AND source<>'import' AND paid_at >= :a AND paid_at < :b", a=sa, b=sb) or 0)),
+                       "new_members": int(one("SELECT COUNT(*) FROM gym_members WHERE gym_id=:g AND source<>'import' AND created_at >= :a AND created_at < :b", a=sa, b=sb) or 0),
+                       "plans_sold": int(one("SELECT COUNT(*) FROM memberships WHERE gym_id=:g AND source='manual' AND state<>'cancelled' AND created_at >= :a AND created_at < :b", a=sa, b=sb) or 0),
+                       "check_ins": int(one("SELECT COUNT(*) FROM checkins WHERE gym_id=:g AND result='success' AND local_date >= :a AND local_date < :b", a=a, b=b) or 0)})
+
+    plans = [{"plan": r[0], "days": int(r[1]), "price": rupees(int(r[2])), "members_on_it_now": int(r[3] or 0), "sold_last_30_days": int(r[4] or 0)}
+             for r in q("""SELECT p.name, p.duration_days, COALESCE(p.offer_price_paise, p.price_paise),
+                                  (SELECT COUNT(DISTINCT m.member_id) FROM memberships m WHERE m.plan_id = p.id AND m.state <> 'cancelled' AND m.start_date <= :d AND m.end_date >= :d),
+                                  (SELECT COUNT(*) FROM memberships m WHERE m.plan_id = p.id AND m.state <> 'cancelled' AND m.created_at >= :s)
+                           FROM plans p WHERE p.gym_id=:g AND p.active = 1 ORDER BY p.duration_days""", d=td, s=now - timedelta(days=30))]
+
+    methods = {r[0]: rupees(int(r[1])) for r in q("""SELECT method, SUM(amount_paise) FROM payments WHERE gym_id=:g AND status='recorded'
+                                                     AND paid_at >= :s GROUP BY method ORDER BY 2 DESC""", s=now - timedelta(days=30))}
+    hours = Counter({int(h): n for h, n in q("""SELECT HOUR(DATE_ADD(at, INTERVAL 330 MINUTE)), COUNT(*) FROM checkins WHERE gym_id=:g
+                                               AND result='success' AND local_date >= :a GROUP BY 1""", a=td - timedelta(days=27))})
+    wdays = Counter({int(w): n for w, n in q("""SELECT WEEKDAY(local_date), COUNT(*) FROM checkins WHERE gym_id=:g AND result='success'
+                                               AND local_date >= :a GROUP BY 1""", a=td - timedelta(days=27))})
+    visits = {"busiest_hours": [f"{_hour(h)} (~{round(n / 4)} a week)" for h, n in hours.most_common(3)],
+              "quietest_hours_with_visits": [_hour(h) for h, _ in sorted(hours.items(), key=lambda x: x[1])[:2]] if hours else [],
+              "busiest_days": [WEEKDAYS[w] for w, _ in wdays.most_common(2)],
+              "check_ins_last_4_weeks": sum(hours.values()),
+              "members_with_live_plan_away_14_plus_days": int(one(
+                  """SELECT COUNT(*) FROM gym_members gm WHERE gm.gym_id=:g AND gm.status='active'
+                     AND (gm.last_checkin_at IS NULL OR gm.last_checkin_at < :c)
+                     AND EXISTS (SELECT 1 FROM memberships m WHERE m.member_id = gm.id AND m.state <> 'cancelled'
+                                 AND m.start_date <= :d AND m.end_date >= :d)""", c=now - timedelta(days=14), d=td) or 0)}
+
+    app = {"members_on_member_app": int(one("""SELECT COUNT(*) FROM gym_members gm JOIN users u ON u.id = gm.user_id
+                                               WHERE gm.gym_id=:g AND gm.status='active' AND u.first_login_at IS NOT NULL""") or 0),
+           "members_with_workout_plan": int(one("""SELECT COUNT(DISTINCT w.user_id) FROM workout_plans w JOIN gym_members gm ON gm.user_id = w.user_id
+                                                   WHERE gm.gym_id=:g AND gm.status='active'""") or 0),
+           "self_check_ins_share_last_30_days": None}
+    tot = int(one("SELECT COUNT(*) FROM checkins WHERE gym_id=:g AND result='success' AND local_date >= :a", a=td - timedelta(days=29)) or 0)
+    selfc = int(one("SELECT COUNT(*) FROM checkins WHERE gym_id=:g AND result='success' AND method='self' AND local_date >= :a", a=td - timedelta(days=29)) or 0)
+    app["self_check_ins_share_last_30_days"] = f"{round(100 * selfc / tot)}%" if tot else "no check-ins yet"
+
+    staff = [{"role": "owner" if r[0] == "owner" else (r[1] or "staff"), "status": r[2]}
+             for r in q("SELECT role, staff_role, status FROM gym_staff WHERE gym_id=:g AND status <> 'deactivated'")]
+    wa = q("SELECT status FROM gym_whatsapp WHERE gym_id=:g LIMIT 1")
+    wa_sent = int(one("SELECT COUNT(*) FROM wa_messages WHERE gym_id=:g AND status IN ('sent','delivered','read') AND created_at >= :s", s=now - timedelta(days=30)) or 0)
+    upi_wait = int(one("SELECT COUNT(*) FROM upi_payment_requests WHERE gym_id=:g AND status='claimed'") or 0)
+    upi_30 = int(one("SELECT COALESCE(SUM(amount_paise),0) FROM upi_payment_requests WHERE gym_id=:g AND status='verified' AND created_at >= :s", s=now - timedelta(days=30)) or 0)
+    automation = {"whatsapp": (wa[0][0] if wa else "not set up"), "whatsapp_messages_sent_last_30_days": wa_sent,
+                  "upi_payments_waiting_for_owner_to_confirm": upi_wait, "paid_by_members_in_app_last_30_days": rupees(upi_30)}
+    return {"members_now": status, "today": today, "last_6_months": months, "plans": plans,
+            "payment_methods_last_30_days": methods, "visits": visits, "member_app": app,
+            "staff": {"count": len(staff), "roles": dict(Counter(s["role"] for s in staff))}, "automation": automation}
+
+
+# ---------------------------------------------------------------- member lists, answered here (names never leave)
+HOWTO = ("how do", "how to", "how can i", "where do", "where can", "where is", "kaise", "ela ", "steps", "what is the way")
+LISTS = [
+    ("dues", ("who owes", "who has dues", "dues list", "pending payment", "who hasn't paid", "who has not paid", "not paid", "baaki", "pending dues", "list of dues", "unpaid")),
+    ("away", ("not visited", "haven't visited", "havent visited", "hasn't visited", "not coming", "stopped coming", "who is absent",
+              "absent members", "inactive members", "haven't come", "hasn't come", "hasnt come", "havent come", "not come",
+              "missing members", "away members", "who stopped", "not been coming", "haven't been")),
+    ("new", ("new members this month", "who joined", "joined this month", "new joinees", "new admissions", "who are the new")),
+    ("today", ("who came today", "checked in today", "who visited today", "came in today", "today's visitors", "who is in the gym", "who is inside")),
+    ("birthday", ("birthday", "birthdays", "janmdin")),
+    ("frozen", ("who is frozen", "frozen members", "on hold", "who froze", "paused members")),
+]
+
+
+def list_answer(db: Session, gym, question: str) -> tuple[str, list] | None:
+    q = question.lower()
+    if any(w in q for w in HOWTO):
+        return None
+    kind = next((k for k, words in LISTS if any(w in q for w in words)), None)
+    if not kind:
+        return None
+    g, td, now = gym.id, today_in(gym.timezone), utcnow()
+    rows = lambda sql, **p: db.execute(text(sql), {"g": g, **p}).all()  # noqa: E731
+    if kind == "dues":
+        ids = [r[0] for r in rows("SELECT id FROM gym_members WHERE gym_id=:g AND status='active'")]
+        st = load_states(db, gym, ids) if ids else {}
+        owing = sorted(((mid, s.due_paise) for mid, s in st.items() if s.due_paise > 0), key=lambda x: -x[1])
+        if not owing:
+            return "Nobody owes you anything right now. Every plan is fully paid.", [("Open payments", "/admin/payments")]
+        names = dict(rows("SELECT id, display_name FROM gym_members WHERE gym_id=:g"))
+        top = owing[:12]
+        out = f"**{len(owing)} member{'s' if len(owing) != 1 else ''}** owe **{rupees(sum(d for _, d in owing))}** in total.\n\n" + \
+            "\n".join(f"- {names.get(m, 'Member')} · **{rupees(d)}**" for m, d in top)
+        if len(owing) > len(top):
+            out += f"\n- …and {len(owing) - len(top)} more"
+        out += "\n\nOpen a member to record the payment, or send them a UPI request so they pay from the app."
+        return out, [("See everyone with dues", "/admin/members?status=dues")]
+    if kind == "away":
+        r = rows("""SELECT gm.display_name, gm.last_checkin_at FROM gym_members gm
+                    WHERE gm.gym_id=:g AND gm.status='active' AND (gm.last_checkin_at IS NULL OR gm.last_checkin_at < :c)
+                    AND EXISTS (SELECT 1 FROM memberships m WHERE m.member_id = gm.id AND m.state <> 'cancelled' AND m.start_date <= :d AND m.end_date >= :d)
+                    ORDER BY gm.last_checkin_at IS NULL, gm.last_checkin_at LIMIT 12""", c=now - timedelta(days=14), d=td)
+        if not r:
+            return "Every member with an active plan has come in during the last 2 weeks. Nice!", []
+        out = "Members with an active plan who haven’t come in for 2+ weeks:\n\n" + "\n".join(
+            f"- {n} · {'never checked in' if t is None else 'last came ' + t.strftime('%d %b')}" for n, t in r)
+        out += "\n\nA short “we miss you” call or WhatsApp often brings them back before they stop renewing."
+        return out, [("Open “Away 14+ days”", "/admin/members?status=away")]
+    if kind == "new":
+        r = rows("""SELECT display_name, created_at FROM gym_members WHERE gym_id=:g AND status='active' AND source<>'import'
+                    AND created_at >= :s ORDER BY created_at DESC LIMIT 15""", s=local_midnight_utc(td.replace(day=1), gym.timezone))
+        if not r:
+            return "No new members have joined this month yet.", [("Add a member", "/admin/members")]
+        return (f"**{len(r)}** new member{'s' if len(r) != 1 else ''} this month:\n\n" + "\n".join(f"- {n} · joined {t.strftime('%d %b')}" for n, t in r),
+                [("Open “New this month”", "/admin/members?status=new_month")])
+    if kind == "today":
+        r = rows("""SELECT gm.display_name, MIN(c.at) FROM checkins c JOIN gym_members gm ON gm.id = c.member_id
+                    WHERE c.gym_id=:g AND c.local_date=:d AND c.result='success' GROUP BY gm.id, gm.display_name ORDER BY 2""", d=td)
+        if not r:
+            return "Nobody has checked in yet today.", [("Open check-ins", "/admin/checkins")]
+        from zoneinfo import ZoneInfo
+        z = ZoneInfo(gym.timezone or "Asia/Kolkata")
+        from datetime import timezone as _tz
+        return (f"**{len(r)}** member{'s' if len(r) != 1 else ''} checked in today:\n\n" + "\n".join(
+            f"- {n} · {t.replace(tzinfo=_tz.utc).astimezone(z).strftime('%I:%M %p').lstrip('0')}" for n, t in r[:20]),
+            [("Open today’s check-ins", "/admin/checkins")])
+    if kind == "birthday":
+        r = rows("""SELECT gm.display_name, u.dob FROM gym_members gm JOIN users u ON u.id = gm.user_id
+                    WHERE gm.gym_id=:g AND gm.status='active' AND u.dob IS NOT NULL""")
+        soon = []
+        for n, dob in r:
+            for yr in (td.year, td.year + 1):
+                try:
+                    d = dob.replace(year=yr)
+                except ValueError:
+                    d = dob.replace(year=yr, day=28)
+                if 0 <= (d - td).days <= 7:
+                    soon.append((d, n))
+                    break
+        if not soon:
+            return "No member birthdays in the next 7 days (only members who added their date of birth are counted).", []
+        soon.sort()
+        return ("Birthdays in the next 7 days:\n\n" + "\n".join(f"- {n} · {'today' if d == td else d.strftime('%d %b')}" for d, n in soon)
+                + "\n\nA birthday wish on WhatsApp is a lovely touch."), []
+    if kind == "frozen":
+        r = rows("""SELECT gm.display_name, f.to_date FROM membership_freezes f JOIN memberships m ON m.id = f.membership_id
+                    JOIN gym_members gm ON gm.id = m.member_id WHERE m.gym_id=:g AND gm.status='active' AND f.ended_at IS NULL
+                    AND f.from_date <= :d AND (f.to_date IS NULL OR f.to_date >= :d) ORDER BY f.to_date""", d=td)
+        if not r:
+            return "No memberships are frozen right now.", []
+        return ("Frozen right now:\n\n" + "\n".join(f"- {n} · {'until ' + t.strftime('%d %b') if t else 'until they come back'}" for n, t in r),
+                [("Open Frozen", "/admin/members?status=frozen")])
+    return None
+
+
+# ---------------------------------------------------------------- follow-ups and links under each answer
+LINKS = [  # words in the answer → a button that opens that place
+    (r"expiring|plans? ends?|renewals? (are|is|went|fell)|call members whose", ("Open Expiring members", "/admin/members?status=expiring")),
+    (r"\bdues?\b|\bowes?\b|\bowed\b", ("Open members with dues", "/admin/members?status=dues")),
+    (r"away 14|haven.t (come|visited)|not visited", ("Open “Away 14+ days”", "/admin/members?status=away")),
+    (r"whatsapp", ("Open WhatsApp", "/admin/whatsapp")),
+    (r"\bupi\b", ("Open UPI to verify", "/admin/upi")),
+    (r"check-?in qr|qr poster", ("Open Check-in QR", "/admin/checkin-qr")),
+    (r"membership plans|create plan|plans? page", ("Open Membership Plans", "/admin/plans")),
+    (r"staff", ("Open Staff & Roles", "/admin/staff")),
+    (r"reports?", ("Open Reports", "/admin/reports")),
+    (r"record payment|payments page", ("Open Payments", "/admin/payments")),
+]
+
+
+def split_follow_ups(answer: str) -> tuple[str, list[str]]:
+    m = re.search(r"\n?\s*FOLLOW[_ -]?UPS?\s*:\s*(.+)$", answer, re.I | re.S)
+    if not m:
+        return answer.strip(), []
+    ups = [x.strip(" -•*\"'") for x in re.split(r"\||\n", m.group(1)) if x.strip(" -•*\"'")]
+    return answer[:m.start()].strip(), [u for u in ups if 4 <= len(u) <= 90][:3]
+
+
+def links_for(answer: str) -> list[tuple[str, str]]:
+    a = answer.lower()
+    out, seen = [], set()
+    for pat, link in LINKS:
+        if re.search(pat, a) and link[1] not in seen:
+            out.append(link)
+            seen.add(link[1])
+    return out[:3]

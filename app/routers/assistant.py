@@ -23,6 +23,7 @@ from app.models import AssistantLog, Gym, User
 from app.responses import DocRoute, ERRORS
 from app.services import ai
 from app.services.cache import rate_limit
+from app.services.assistant_facts import links_for, list_answer, more_facts, split_follow_ups
 from app.services.gym_score import NEXT, gym_numbers, gym_score
 from app.utils import iso, rupees, today_in, utcnow
 
@@ -33,63 +34,82 @@ console = APIRouter(prefix="/internal/insights", tags=["Executive console"], rou
 GUIDE = """
 DUMBBEL.fit dashboard, how things work (left menu names in quotes):
 - Add a member: "Members" → Add member → Individual (one person) or Custom (several people, e.g. a couple or family). "Save & assign plan" gives a plan and records what they paid. Import an Excel/Google sheet with Import; nothing is saved until you confirm.
-- Plans: "Membership Plans" → Create plan (name, days, price; optional offer price, joining fee, GST). Changing a price never changes what current members paid.
+- Plans: "Membership Plans" → Create plan (name, days, price; optional offer price, joining fee, GST, freeze allowed). Changing a price never changes what current members paid.
 - Renew: open the member → Renew / Assign plan. A renewal starts the day after the current plan ends. Upgrade or change plan by choosing Replace.
-- Payments: "Payments" → Record payment (cash, UPI, card, bank). Part payments are fine; the rest stays as due. A receipt is created (and sent on WhatsApp if linked). Undo with Void payment. Dues: Members list → filter "Dues".
+- Freeze / pause: open the member → their plan → Freeze (travel, medical; the end date moves forward by the frozen days) → Unfreeze any time; unused days come back. Cancel a plan from the same menu with a reason.
+- Payments: "Payments" → Record payment (cash, UPI, card, bank). Part payments are fine; the rest stays as due. A receipt is created (and sent on WhatsApp if linked). Undo with Void payment. Dues: Members list → filter "Dues". Money paid ahead is kept as "paid in advance" and used automatically at the next renewal.
 - UPI: add your UPI ID in Settings. Members renew or pay dues in their app: GPay / PhonePe / Paytm opens with the amount, they pay and paste the 12-digit UTR, and the payment is confirmed at once (plan renewed, receipt sent). Under "UPI to verify" → "Check bank", tick Received after checking your bank, or Not received to undo it (payment voided, renewal cancelled). The owner can switch auto-confirm off there; then every payment waits under "To verify".
-- Check-in: print the QR poster from "Check-in QR" and put it at the entrance. Members scan it with their phone camera; no location is needed. Expired, frozen or not-yet-started plans are stopped at the door. The desk can also scan a member's QR or check in by name at "Check-in desk". "Reset QR" if a copy leaked.
-- Staff: "Staff & Roles" → Add staff with a role (manager, receptionist, trainer) and choose what they can do. Staff mark attendance by scanning the same QR when they arrive and leave; a shift left open ends by itself after 8 hours. Location for staff is optional (owner switch under Check-in QR → Rules & location).
-- WhatsApp: "WhatsApp" → Link, scan with the gym's WhatsApp (Linked devices). Then welcome messages, receipts and expiry reminders go from the gym's own number. Automations can be switched on/off.
-- Members list filters: Active, Expiring, Expired, Frozen, Dues, "Away 14+ days" (not visited), New this month, Renewed this month. Export downloads a sheet for Excel.
-- Reports & Analytics: collections, renewals, new members and attendance by day and month.
-- Member app: members sign in with the phone number the gym has; they see their plan and days left, check in, see streaks and badges, renew and pay online.
+- Check-in: print the QR poster from "Check-in QR" and put it at the entrance. Members scan it with their phone camera; no location is needed. Expired, frozen or not-yet-started plans are stopped at the door. The desk can also scan a member's QR or check in by name at "Check-in desk". "Reset QR" if a copy leaked. "Attendance" shows who came on each day.
+- Staff: "Staff & Roles" → Add staff with a role (manager, receptionist, trainer) and choose what they can do (e.g. take payments). Staff mark attendance by scanning the same QR when they arrive and leave; a shift left open ends by itself after 8 hours. Location for staff is optional (owner switch under Check-in QR → Rules & location).
+- WhatsApp: "WhatsApp" → Link, scan with the gym's WhatsApp (Linked devices). Then welcome messages (with payment and the member app link), receipts and expiry reminders go from the gym's own number. Automations can be switched on/off and messages edited there.
+- Personal training: open a member → Personal training → turn on, add the trainer and monthly fee. Members list → filter "Personal training".
+- Member notes: open a member → Notes (injuries, preferences). Only staff see them.
+- Members list filters: Active, Expiring, Expired, Frozen, Dues, "Away 14+ days" (not visited), "Not on app", Personal training, New this month, Renewed this month. Export downloads a sheet for Excel.
+- Reports & Analytics: collections, renewals, new members and attendance by day and month; download as a sheet.
+- Gym score (Overview): 0–100 from retention 25%, renewals 25%, attendance 20%, collection 15%, new members 15%.
+- Member app (dumbbel.fit/member): members sign in with the phone number the gym has; they see their plan and days left, check in by scanning the gym QR, see streaks and badges, renew and pay dues by UPI, pay in advance, make a free workout plan, and see steps, calories and BMI. Ask members to install it from the welcome WhatsApp link.
 - Help: the ? button on every page, or WhatsApp the DUMBBEL.fit team from there.
 """.strip()
 
-SYSTEM = """You are "Ask DUMBBEL", the assistant inside the DUMBBEL.fit gym dashboard. You help gym owners and managers
-understand their gym's numbers and use the dashboard. You get GYM DATA (already worked out) and a GUIDE (how the dashboard works).
+SYSTEM = """You are "Ask DUMBBEL", the assistant inside the DUMBBEL.fit gym dashboard: a sharp, friendly business partner
+for Indian gym owners and their staff. You get GYM DATA (already worked out from this gym's own records) and a GUIDE
+(how the dashboard works). Be specific, practical and short.
 
 Rules:
 - Facts about the gym come ONLY from GYM DATA. Use WHAT_CHANGED and SCORE_SUMMARY as written: never do your own maths,
-  never reverse a direction (up/down), never invent a number. If something isn't there, say you don't have it.
-- Never show field names, JSON, code or words like "whatsapp_linked", "true/false", "null". Say it in plain words.
+  never reverse a direction (up/down), never invent a number. If something isn't in GYM DATA, say you don't have it.
+- Never show field names, JSON, code or words like "true/false", "null". Say it in plain words.
 - Reply in the same language and style as the question: English → English; Hindi or Hinglish → Hinglish (Roman letters);
   Telugu → Telugu (or Tenglish if they wrote in Roman letters).
 - Money stays as written in GYM DATA (₹1,23,000).
-- Never write labels like "One sentence:" or "Answer:". No tables, no "#" headings, no greetings, no sign-off.
+- No tables, no "#" headings, no greetings, no sign-off, no labels like "Answer:".
+- You do not have member names or phone numbers. For lists of people, tell them to ask here "Who owes dues?", "Who hasn't
+  come in 2 weeks?", "Who should I call to renew?", "Who came today?", or use the Members list and its filters.
 
-Two kinds of questions, two shapes:
+Pick the shape that fits the question:
 
-A) "How do I…" / "Where is…" → only numbered steps from the GUIDE (2 to 5 steps). Nothing about the gym's numbers.
+A) "How do I… / Where is…" → only numbered steps from the GUIDE (2 to 6 steps), naming the exact menu and buttons.
 
-B) Anything about the gym's numbers or performance → exactly this shape:
+B) "Why / what happened / how is my gym doing" → exactly:
 <one plain sentence that answers directly, key number in **bold**>
 
 Why:
-- <2 to 4 bullets; each is one fact from WHAT_CHANGED / SCORE_SUMMARY with its number in **bold**; things that hurt first>
+- <2 to 4 bullets, each one fact from GYM DATA with its number in **bold**; things that hurt first>
 
 What to do:
 1. <1 to 3 short steps, each naming the exact place in the dashboard from the GUIDE>
 
-Example of shape B:
-Revenue is down **38%**: ₹62,000 this month against ₹1,00,000 in the same days last month.
+C) A quick number ("how much today", "how many members", "busiest time") → one or two sentences with the number in
+**bold** and one helpful comparison or next step. No sections.
 
-Why:
-- **6 fewer renewals** (4 vs 10)
-- **12 plans ended and were not renewed**
-- New members held steady (**8** vs **8**)
+D) Ideas and advice ("how do I get more members", "offer ideas", "how to increase renewals") → 3 to 5 numbered ideas
+that fit THIS gym's numbers (mention the number that makes each idea relevant), each with how to do it in DUMBBEL if possible.
 
-What to do:
-1. Members → filter Expiring: call the members whose plans end this week.
-2. WhatsApp → turn on expiry reminders so renewals go out by themselves.
+Always end with one last line, exactly in this form, with 2 or 3 short follow-up questions the owner may ask next
+(in the same language as the reply):
+FOLLOW_UPS: <question> | <question> | <question>
+"""
 
-- You do not have member names or phone numbers; for lists of people, say they can ask "Who are my best members?" or
-  "Who should I call to renew?" here, or use the Members list and its filters.
-- If asked something unrelated to running the gym or using DUMBBEL.fit, say politely that you can help with the gym and the dashboard."""
+SUGGESTED = ["Why did my revenue change this month?", "Who owes dues?", "Who hasn't come in 2 weeks?",
+             "How can I improve my gym score?", "How do I send expiry reminders on WhatsApp?", "Who should I call today to renew?"]
 
-SUGGESTED = ["Why did my revenue change this month?", "Who are my best members?", "How many members haven't visited in 10 days?",
-             "How can I improve my gym score?", "How do I send expiry reminders on WhatsApp?",
-             "How do I add a couple on one plan?", "Who should I call today to renew?"]
+TOPICS = [
+    {"key": "money", "label": "Money", "icon": "indian-rupee", "questions": [
+        "How much did we collect today?", "Why did my revenue change this month?", "Who owes dues?", "Which plan sells the most?"]},
+    {"key": "renewals", "label": "Renewals & members", "icon": "refresh-cw", "questions": [
+        "Who should I call today to renew?", "Who hasn't come in 2 weeks?", "Who joined this month?", "How can I improve renewals?"]},
+    {"key": "visits", "label": "Visits & crowd", "icon": "calendar-check", "questions": [
+        "When is my gym busiest?", "Who came today?", "Any birthdays this week?", "How many members use the app?"]},
+    {"key": "howto", "label": "How do I…", "icon": "circle-help", "questions": [
+        "How do I freeze a membership?", "How do members pay by UPI?", "How do I add staff?", "How do I send expiry reminders on WhatsApp?"]},
+    {"key": "grow", "label": "Grow my gym", "icon": "trending-up", "questions": [
+        "How can I get more new members?", "How can I improve my gym score?", "Give me an offer idea for this month", "How do I bring back members who stopped coming?"]},
+]
+
+
+FOLLOW_DEFAULT = {"how_to": ["How do I record a payment?", "How do members pay by UPI?"],
+                  "members": ["Who owes dues?", "Who hasn't come in 2 weeks?", "Who should I call today to renew?"],
+                  "numbers": ["Who should I call today to renew?", "How can I improve my gym score?"]}
 
 
 def _readable(obj):
@@ -216,11 +236,20 @@ def people_answer(db: Session, gym, question: str) -> str | None:
 def plain_answer(raw: dict, question: str) -> str:
     """Used when the AI model is slow or down: answer only what was asked, straight from the numbers or the guide."""
     q = question.lower()
-    if _has(q, *HOW):
-        words = [w.strip("?.,!") for w in q.split() if len(w) > 3]
-        hits = [ln for ln in GUIDE.splitlines() if ln.startswith("-") and any(w and w in ln.lower() for w in words)]
+    if _has(q, *HOW) and not _has(q, "score", "grade", "perform", "revenue", "income", "renewal", "attendance"):
+        stop = {"how", "do", "does", "can", "the", "a", "an", "my", "i", "to", "in", "on", "for", "of", "and", "where", "is", "what",
+                "with", "from", "member", "members", "dashboard", "dumbbel", "please", "kaise", "karna", "karu"}
+        words = [w.strip("?.,!") for w in q.split() if len(w.strip("?.,!")) > 2 and w.strip("?.,!") not in stop]
+        stems = [w[:-1] if w.endswith("s") else w for w in words]
+        def score(ln):  # the line's own topic (before the colon) counts most, an exact topic word even more
+            head, _, body = ln.lower().partition(":")
+            head_words = {w.strip("-/ ") for w in head.split()}
+            return sum(3 * (st in head_words) + 2 * (st in head) + (st in body) for st in stems)
+        lines = [ln for ln in GUIDE.splitlines() if ln.startswith("-")]
+        ranked = sorted(((score(ln), i, ln) for i, ln in enumerate(lines)), key=lambda x: (-x[0], x[1]))
+        hits = [ln for sc, _, ln in ranked if sc > 0][:2]
         if hits:
-            return "Here’s how:\n" + "\n".join(hits[:3])
+            return "Here’s how:\n" + "\n".join(hits)
     n, s = raw["numbers"], raw["score"]
     rv, out = n["revenue"], []
     if _has(q, "revenue", "income", "money", "collection", "sales", "earning", "kamai", "paisa", "decrease", "increase", "drop", "down", "change"):
@@ -276,16 +305,24 @@ def ask(body: AskIn, ctx: GymCtx = Depends(perm_ctx("payments.view")), db: Sessi
     sc = gym_score(db, gym)
     raw = _facts(db, gym, sc)
     raw["score"]["score"], raw["score"]["grade"] = sc["score"], sc["grade"]
+    try:
+        raw["now"] = more_facts(db, gym)
+    except Exception:  # the extra picture must never stop an answer
+        db.rollback()
     facts = _readable(raw)
-    hist = [{"role": h.get("role"), "content": str(h.get("content", ""))[:1500]} for h in body.history[-6:]
+    hist = [{"role": h.get("role"), "content": str(h.get("content", ""))[:1500]} for h in body.history[-8:]
             if h.get("role") in ("user", "assistant") and h.get("content")]
     msgs = [{"role": "system", "content": SYSTEM},
             {"role": "system", "content": "GUIDE:\n" + GUIDE},
             {"role": "system", "content": f"GYM DATA for {gym.name} (asked by {ctx.role_name or 'staff'}):\n" + json.dumps(facts, ensure_ascii=False)},
             *hist, {"role": "user", "content": body.question.strip()}]
     t0 = time.perf_counter()
-    local = people_answer(db, gym, body.question)  # about specific members: answered here, names never sent to the AI
-    if local:
+    links: list = []
+    listed = list_answer(db, gym, body.question)  # member lists: answered here, names never sent to the AI
+    local = None if listed else people_answer(db, gym, body.question)
+    if listed:
+        (answer, links), provider = listed, "local"
+    elif local:
         answer, provider = local, "local"
     else:
         try:
@@ -295,16 +332,24 @@ def ask(body: AskIn, ctx: GymCtx = Depends(perm_ctx("payments.view")), db: Sessi
     ms = int((time.perf_counter() - t0) * 1000)
     q = body.question.lower()
     topic = "how_to" if _has(q, *HOW) else "members" if provider == "local" else "numbers"
-    log = AssistantLog(gym_id=gym.id, user_id=ctx.user.id, question=body.question.strip()[:600], answer=answer[:4000],
+    log = AssistantLog(gym_id=gym.id, user_id=ctx.user.id, question=body.question.strip()[:600], answer=split_follow_ups(answer)[0][:4000],
                        topic=topic, provider=provider, ms=ms)
     db.add(log)
     db.commit()
-    return {"id": log.id, "answer": answer, "ms": ms, "quick": provider == "numbers"}
+    shown, follow = split_follow_ups(answer)
+    if not links:
+        links = links_for(shown)
+    if not follow:
+        follow = FOLLOW_DEFAULT.get(topic, [])
+    asked = body.question.strip().lower().rstrip("?")
+    follow = [f for f in follow if f.lower().rstrip("?") != asked][:3]
+    return {"id": log.id, "answer": shown, "ms": ms, "quick": provider == "numbers", "source": provider,
+            "follow_ups": follow, "links": [{"label": l, "to": t} for l, t in links]}
 
 
 @router.get("/gyms/{gymId}/assistant", summary="Ask DUMBBEL: is it on, and suggested questions")
 def assistant_info(ctx: GymCtx = Depends(perm_ctx("payments.view"))):
-    return {"enabled": True, "ai": ai.assistant_enabled(), "suggested": SUGGESTED}
+    return {"enabled": True, "ai": ai.assistant_enabled(), "suggested": SUGGESTED, "topics": TOPICS}
 
 
 class FeedbackIn(BaseModel):

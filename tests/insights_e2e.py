@@ -259,7 +259,7 @@ expect("revenue: bands cover every live gym", sum(b["gyms"] for b in rv["bands"]
 expect("revenue: bands add up to the members and money", (sum(b["members"] for b in rv["bands"]), sum(b["collected_paise"] for b in rv["bands"])),
        (rv["today"]["active_members"], rv["today"]["collected_30d_paise"]))
 expect("revenue: collected matches the payments table", rv["today"]["collected_30d_paise"], int(sql(
-    "SELECT COALESCE(SUM(p.amount_paise),0) FROM payments p JOIN gyms g ON g.id=p.gym_id AND g.status='active' "
+    "SELECT COALESCE(SUM(p.amount_paise),0) FROM payments p JOIN gyms g ON g.id=p.gym_id AND g.status='active' AND g.is_test=0 "
     "WHERE p.status='recorded' AND p.source<>'import' AND p.paid_at >= :s",
     s=__import__("app.routers.insights", fromlist=["x"]).utc_start(__import__("app.routers.insights", fromlist=["x"]).today_ist() - __import__("datetime").timedelta(days=30))).scalar()))
 expect("revenue: 8 ideas, each with rows and a take-up", (len(rv["ideas"]), all(i["rows"] and 0 < i["take_pct"] <= 100 for i in rv["ideas"])), (8, True))

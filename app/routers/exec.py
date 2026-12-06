@@ -10,7 +10,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import Response
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -58,6 +58,7 @@ def delta(cur: float, prev: float) -> float | None:
 DUES_SQL = """
 SELECT COALESCE(SUM(GREATEST(0, m.price_paise - COALESCE(pp.paid,0) - COALESCE(ca.applied,0))),0)
 FROM memberships m
+JOIN gym_members gmd ON gmd.id = m.member_id AND gmd.status = 'active'
 LEFT JOIN (SELECT membership_id, SUM(amount_paise) paid FROM payments WHERE status='recorded' AND membership_id IS NOT NULL
            GROUP BY membership_id) pp ON pp.membership_id = m.id
 LEFT JOIN (SELECT membership_id, SUM(amount_paise) applied FROM credit_applications WHERE reversed_at IS NULL
@@ -368,6 +369,39 @@ def usage(admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
     return out
 
 
+@router.get("/usage/gyms", summary="Every live gym's usage, row by row: days a week, last active, staff vs member activity, 28-day strip")
+def usage_gyms(admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.services.usage import gym_usage_rows
+    key = f"exec:usage-gyms:{testgyms.cache_tag(db)}"
+    hit = cache.get(key)
+    if hit:
+        return json.loads(hit)
+    out = gym_usage_rows(db)
+    cache.set(key, json.dumps(out), ex=300)
+    return out
+
+
+@router.get("/usage/gyms/{gymId}", summary="One gym's usage day by day (60 days): check-ins, staff actions, payments, plans sold, staff")
+def usage_gym(gymId: str, days: int = Query(60, ge=7, le=120), admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.services.usage import gym_usage_detail
+    out = gym_usage_detail(db, gymId, days)
+    if not out:
+        raise ApiError(404, "NOT_FOUND", "That gym wasn’t found.")
+    return out
+
+
+@router.get("/workouts", summary="Workout plans: adoption, weekly use and completion, what members choose, per gym")
+def workouts(admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.services.workout_stats import workout_stats
+    key = f"exec:workouts:{testgyms.cache_tag(db)}"
+    hit = cache.get(key)
+    if hit:
+        return json.loads(hit)
+    out = workout_stats(db)
+    cache.set(key, json.dumps(out, default=str), ex=300)
+    return out
+
+
 @router.get("/analytics/gyms", summary="Every gym's performance: members, check-ins, GMV, adoption, health score + flags")
 def analytics_gyms(rng: Range = Query("30d", alias="range"), sort: Literal["gmv", "checkins", "members", "health", "adoption", "newest", "name"] = "gmv",
                    status: Literal["pending", "active", "rejected", "suspended"] | None = None, q: str | None = None,
@@ -433,9 +467,14 @@ def analytics_gym(gymId: str, rng: Range = Query("30d", alias="range"), admin: U
         by_hour[int(r["h"])] = r["n"]
     plans = rows(db, """SELECT m.plan_name name, COUNT(*) sold, SUM(m.price_paise) value FROM memberships m
                         WHERE m.gym_id=:g AND m.created_at >= :s AND m.state<>'cancelled' GROUP BY m.plan_name ORDER BY sold DESC LIMIT 8""", **P)
-    status_mix = rows(db, """SELECT CASE WHEN suspended_at IS NOT NULL AND end_date >= :td THEN 'suspended' WHEN state='frozen' THEN 'frozen'
-                             WHEN start_date > :td THEN 'upcoming' WHEN end_date < :td THEN 'expired' ELSE 'active' END st, COUNT(*) n
-                             FROM memberships WHERE gym_id=:g AND state<>'cancelled' GROUP BY st""", **P)
+    # each active member once, by their current plan — the same rule as the gym's own dashboard (not every plan ever sold)
+    from collections import Counter as _C
+    from app.models import Gym as _Gym, GymMember as _GM
+    from app.services.rules import load_states
+    _g = db.get(_Gym, gymId)
+    _ids = list(db.scalars(select(_GM.id).where(_GM.gym_id == gymId, _GM.status == "active")))
+    _st = load_states(db, _g, _ids) if _ids else {}
+    status_mix = [{"st": k, "n": n} for k, n in _C(s.status if s.current else "no_plan" for s in _st.values()).most_common()]
     staff = rows(db, """SELECT s.id, u.name, u.phone, s.role, s.staff_role, s.status, s.can_record_payments, u.last_login_at FROM gym_staff s JOIN users u ON u.id=s.user_id
                         WHERE s.gym_id=:g ORDER BY s.role, u.name""", **P)
     for s in staff:
