@@ -213,12 +213,25 @@ LINKS = [  # words in the answer → a button that opens that place
 ]
 
 
+FOLLOW_RE = re.compile(r"^\s*[*_`>#-]*\s*FOLLOW[\s_-]?UPS[*_`]*\s*[:：]\s*(.*)$", re.I)
+
+
 def split_follow_ups(answer: str) -> tuple[str, list[str]]:
-    m = re.search(r"\n?\s*FOLLOW[_ -]?UPS?\s*:\s*(.+)$", answer, re.I | re.S)
-    if not m:
-        return answer.strip(), []
-    ups = [x.strip(" -•*\"'") for x in re.split(r"\||\n", m.group(1)) if x.strip(" -•*\"'")]
-    return answer[:m.start()].strip(), [u for u in ups if 4 <= len(u) <= 90][:3]
+    """Take the "FOLLOW_UPS: a | b | c" line(s) out of the reply, wherever the model put them, and keep the rest."""
+    ups, keep = [], []
+    for line in (answer or "").splitlines():
+        m = FOLLOW_RE.match(line)
+        if m:
+            ups += [x.strip(" -•*\"'`") for x in m.group(1).split("|")]
+        else:
+            keep.append(line)
+    body = "\n".join(keep).strip()
+    seen, out = set(), []
+    for u in ups:
+        if 4 <= len(u) <= 120 and u.lower() not in seen:
+            seen.add(u.lower())
+            out.append(u)
+    return body, out[:3]
 
 
 def links_for(answer: str) -> list[tuple[str, str]]:

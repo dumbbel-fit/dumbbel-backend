@@ -236,6 +236,20 @@ def people_answer(db: Session, gym, question: str) -> str | None:
 def plain_answer(raw: dict, question: str) -> str:
     """Used when the AI model is slow or down: answer only what was asked, straight from the numbers or the guide."""
     q = question.lower()
+    if _has(q, "more member", "more new", "new members", "get members", "grow", "increase", "attract", "referral", "refer",
+            "offer", "idea", "marketing", "promot", "more people", "more customers", "bring back", "win back"):
+        n = raw.get("numbers", {})
+        tips = []
+        away = n.get("members_not_visited_10_days")
+        if away:
+            tips.append(f"Win back the **{away}** active members who haven’t visited in 10 days: a quick call or WhatsApp often brings them back (Members → Away 14+ days).")
+        exp = n.get("expiring_next_7_days")
+        if exp:
+            tips.append(f"Renew the **{exp}** plans ending this week before they lapse — keeping a member is cheaper than finding a new one (Members → Expiring).")
+        tips.append("Ask your regulars for referrals: offer a free week or ₹200–500 off their next renewal for every friend who joins. Your most regular members are the best people to ask — ask me “Who are my best members?”.")
+        tips.append("Run a short, dated offer (e.g. 15 days): a joining-fee waiver or a 3-month plan at a small discount. Create it under Membership Plans with an offer price, then share it on WhatsApp and Instagram.")
+        tips.append("Put the check-in QR poster at the entrance and ask every walk-in to install the member app — members who use the app come more often and renew more.")
+        return "Here are ideas that fit your gym right now:\n\n" + "\n".join(f"{i + 1}. {t}" for i, t in enumerate(tips[:5]))
     if _has(q, *HOW) and not _has(q, "score", "grade", "perform", "revenue", "income", "renewal", "attendance"):
         stop = {"how", "do", "does", "can", "the", "a", "an", "my", "i", "to", "in", "on", "for", "of", "and", "where", "is", "what",
                 "with", "from", "member", "members", "dashboard", "dumbbel", "please", "kaise", "karna", "karu"}
@@ -326,17 +340,19 @@ def ask(body: AskIn, ctx: GymCtx = Depends(perm_ctx("payments.view")), db: Sessi
         answer, provider = local, "local"
     else:
         try:
-            answer, provider = ai.ask(msgs)
+            answer, provider = ai.ask(msgs, max_tokens=1300)
         except ai.AiUnavailable:  # model slow or down: still answer, straight from the numbers
             answer, provider = plain_answer(raw, body.question), "numbers"
     ms = int((time.perf_counter() - t0) * 1000)
     q = body.question.lower()
     topic = "how_to" if _has(q, *HOW) else "members" if provider == "local" else "numbers"
-    log = AssistantLog(gym_id=gym.id, user_id=ctx.user.id, question=body.question.strip()[:600], answer=split_follow_ups(answer)[0][:4000],
+    log = AssistantLog(gym_id=gym.id, user_id=ctx.user.id, question=body.question.strip()[:600], answer=(split_follow_ups(answer)[0] or "(empty reply)")[:4000],
                        topic=topic, provider=provider, ms=ms)
     db.add(log)
     db.commit()
     shown, follow = split_follow_ups(answer)
+    if not shown:  # the model sent only follow-ups (or nothing usable): answer from the numbers instead
+        shown, provider = plain_answer(raw, body.question), "numbers"
     if not links:
         links = links_for(shown)
     if not follow:
