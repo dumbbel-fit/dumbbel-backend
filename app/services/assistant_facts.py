@@ -210,18 +210,49 @@ def list_answer(db: Session, gym, question: str) -> tuple[str, list, list] | Non
 
 
 # ---------------------------------------------------------------- follow-ups and links under each answer
-LINKS = [  # words in the answer → a button that opens that place
-    (r"expiring|plans? ends?|renewals? (are|is|went|fell)|call members whose", ("Open Expiring members", "/admin/members?status=expiring")),
-    (r"\bdues?\b|\bowes?\b|\bowed\b", ("Open members with dues", "/admin/members?status=dues")),
-    (r"away 14|haven.t (come|visited)|not visited", ("Open “Away 14+ days”", "/admin/members?status=away")),
-    (r"whatsapp", ("Open WhatsApp", "/admin/whatsapp")),
-    (r"\bupi\b", ("Open UPI to verify", "/admin/upi")),
-    (r"check-?in qr|qr poster", ("Open Check-in QR", "/admin/checkin-qr")),
-    (r"membership plans|create plan|plans? page", ("Open Membership Plans", "/admin/plans")),
-    (r"staff", ("Open Staff & Roles", "/admin/staff")),
-    (r"reports?", ("Open Reports", "/admin/reports")),
-    (r"record payment|payments page", ("Open Payments", "/admin/payments")),
+# Buttons under an answer: (pattern, label, where). "action:x" opens that form right in the dashboard.
+LINKS = [
+    (r"record(ing)? (a |the )?payment|take (a )?payment|collect (the )?(money|payment)|receipt|void", "💳 Record a payment", "action:payment"),
+    (r"add (a |new )?members?|new member|couple|family|enrol|admission|join(ing)? form", "➕ Add a member", "action:addMember"),
+    (r"import|excel|google sheet|spreadsheet|csv|upload (the )?list", "📥 Import members", "/admin/import"),
+    (r"renew|assign (a )?plan|give (a |them a )?plan|upgrade|change (the |their )?plan|replace", "🔁 Give or renew a plan", "action:assign"),
+    (r"create (a )?plan|membership plans?|price|offer price|joining fee|\bgst\b|new plan", "📋 Membership Plans", "/admin/plans"),
+    (r"freez|unfreez|pause|on hold|cancel (a |the )?(plan|membership)", "❄️ Open Members", "/admin/members"),
+    (r"\bdues?\b|\bowes?\b|\bowed\b|pending payment|baaki", "💰 Members with dues", "/admin/members?status=dues"),
+    (r"expiring|plans? ends?|ending (this|soon)|call (members|them) (whose|to renew)", "⏳ Expiring members", "/admin/members?status=expiring"),
+    (r"away 14|haven.?t (come|visited)|not visited|stopped coming|absent|win back", "😴 Away 14+ days", "/admin/members?status=away"),
+    (r"personal training|\bpt\b|trainer fee", "🏋️ Personal training members", "/admin/members?status=pt"),
+    (r"\butr\b|upi to verify|check bank|verify (the )?upi|confirm (the )?upi|auto-?confirm|pay (by|with|via|through) upi|\bupi\b", "📲 UPI to verify", "/admin/upi"),
+    (r"upi id|add (your |a )?upi|settings|pay (by|with|via|through) upi|online payment", "⚙️ Settings (UPI ID)", "/admin/settings"),
+    (r"check-?in qr|qr poster|print (the )?(qr|poster)|reset qr|location", "🔳 Check-in QR poster", "/admin/checkin-qr"),
+    (r"scan (a |the )?member|check (them|a member|someone) in|check-?in desk|by name", "📷 Scan a member’s QR", "action:scan"),
+    (r"attendance|who came|visits by day", "📅 Attendance", "/admin/attendance"),
+    (r"add (a )?staff|staff|trainer|receptionist|manager|roles?|permission|shift", "👤 Staff & Roles", "action:staff"),
+    (r"whatsapp|reminder|welcome message|automation|broadcast", "💬 WhatsApp", "/admin/whatsapp"),
+    (r"reports?|analytics|export|download (a )?sheet", "📈 Reports & Analytics", "/admin/reports"),
+    (r"gym profile|logo|photos?|timings|opening hours|address|documents?", "🏢 Gym Profile", "/admin/profile"),
+    (r"gym score", "⭐ Overview (gym score)", "/admin"),
+    (r"members? list|all members|members page|\bmembers\b.*filter", "👥 Members", "/admin/members"),
+    (r"payments page|payment history|all payments", "💳 Payments", "/admin/payments"),
 ]
+
+
+def links_for(answer: str, question: str = "") -> list[tuple[str, str]]:
+    """Up to 3 buttons: what the question asks about first, then what the answer talks about."""
+    # table rows ("| New members | 8 | 1 |") would suggest the wrong pages: match the question, the text and the steps
+    text_only = "\n".join(l for l in (answer or "").splitlines() if not l.lstrip().startswith("|"))
+    qa, aa = (question or "").lower(), text_only.lower()
+    scored = []
+    for i, (pat, label, to) in enumerate(LINKS):
+        sc = 3 * bool(re.search(pat, qa)) + bool(re.search(pat, aa))
+        if sc:
+            scored.append((-sc, i, label, to))
+    out, seen = [], set()
+    for _, _, label, to in sorted(scored):
+        if to not in seen:
+            out.append((label, to))
+            seen.add(to)
+    return out[:3]
 
 
 FOLLOW_RE = re.compile(r"^\s*[*_`>#-]*\s*FOLLOW[\s_-]?UPS[*_`]*\s*[:：]\s*(.*)$", re.I)
@@ -243,13 +274,3 @@ def split_follow_ups(answer: str) -> tuple[str, list[str]]:
             seen.add(u.lower())
             out.append(u)
     return body, out[:3]
-
-
-def links_for(answer: str) -> list[tuple[str, str]]:
-    a = answer.lower()
-    out, seen = [], set()
-    for pat, link in LINKS:
-        if re.search(pat, a) and link[1] not in seen:
-            out.append(link)
-            seen.add(link[1])
-    return out[:3]

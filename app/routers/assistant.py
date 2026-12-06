@@ -68,6 +68,8 @@ Rules:
 - When comparing 2+ numbers side by side (this month vs last month, plans, months), add a small markdown table
   (| col | col |, a header row, max 6 rows, short cells). Otherwise no tables.
 - No "#" headings, no greetings, no sign-off, no labels like "Answer:".
+- Don't write web links or URLs: buttons that open the right page or form are added under your answer automatically.
+  Just name the place, e.g. **Payments** → **Record payment**.
 - You do not have member names or phone numbers. For lists of people, tell them to ask here "Who owes dues?", "Who hasn't
   come in 2 weeks?", "Who should I call to renew?", "Who came today?", or use the Members list and its filters.
 
@@ -387,7 +389,7 @@ def ask(body: AskIn, ctx: GymCtx = Depends(perm_ctx("payments.view")), db: Sessi
     if not shown:  # the model sent only follow-ups (or nothing usable): answer from the numbers instead
         shown, provider = plain_answer(raw, body.question), "numbers"
     if not links:
-        links = links_for(shown)
+        links = links_for(shown, body.question)
     if not follow:
         follow = FOLLOW_DEFAULT.get(topic, [])
     asked = body.question.strip().lower().rstrip("?")
