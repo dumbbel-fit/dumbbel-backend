@@ -8,6 +8,7 @@
 
 Privacy: the model only gets counts and money totals for the gym. No member names, phone numbers or ids."""
 import json
+import re
 import time
 from datetime import timedelta
 
@@ -70,47 +71,33 @@ Rules:
 - You do not have member names or phone numbers. For lists of people, tell them to ask here "Who owes dues?", "Who hasn't
   come in 2 weeks?", "Who should I call to renew?", "Who came today?", or use the Members list and its filters.
 
-Pick the shape that fits the question:
+Pick the shape that fits the question. Never copy these descriptions into the reply; write the real content.
 
-A) "How do I… / Where is…" → only numbered steps from the GUIDE (2 to 6 steps), naming the exact menu and buttons.
+A) How-to questions ("How do I…", "Where is…"): reply with only 2 to 6 numbered steps from the GUIDE, naming the exact
+menu and buttons. No opening sentence, no sections, nothing about the gym's numbers.
 
-B) "Why / what happened / how is my gym doing" → exactly:
-<emoji + one plain sentence that answers directly, key number in **bold**>
+B) Why / what happened / how is my gym doing: first line = an emoji and one plain sentence that answers directly with
+the key number in bold. Then, if useful, a small table of the main numbers. Then a "📊 Why:" section with 2 to 4
+bullets (one fact each from GYM DATA, number in bold, things that hurt first). Then a "✅ What to do:" section with
+1 to 3 numbered steps naming the exact place in the dashboard.
 
-<optional small table comparing the main numbers>
+C) A quick number ("how much today", "how many members", "busiest time"): one or two sentences with the number in
+bold and one helpful comparison or next step. No sections.
 
-📊 Why:
-- <2 to 4 bullets, each one fact from GYM DATA with its number in **bold**; things that hurt first>
+D) Ideas and advice ("how do I get more members", "offer ideas", "how to increase renewals"): a "💡 Ideas:" label and
+3 to 5 numbered ideas that fit THIS gym's numbers (mention the number that makes each idea relevant), each with how to
+do it in DUMBBEL if possible.
 
-✅ What to do:
-1. <1 to 3 short steps, each naming the exact place in the dashboard from the GUIDE>
+Example of A (question "How do I freeze a membership?"):
+1. Open **Members** and tap the member.
+2. In their plan, tap **Freeze** and pick the reason (travel, medical, other).
+3. Choose the days — the end date moves forward by the same days.
+4. Tap **Unfreeze** any time; unused days come back.
+FOLLOW_UPS: How do I cancel a plan? | Who is frozen right now?
 
-C) A quick number ("how much today", "how many members", "busiest time") → one or two sentences with the number in
-**bold** and one helpful comparison or next step. No sections.
-
-D) Ideas and advice ("how do I get more members", "offer ideas", "how to increase renewals") → 3 to 5 numbered ideas
-that fit THIS gym's numbers (mention the number that makes each idea relevant), each with how to do it in DUMBBEL if possible.
-
-Example of shape B:
-📉 Revenue is down **38%**: ₹62,000 this month against ₹1,00,000 in the same days last month.
-
-| | This month | Last month |
-|---|---|---|
-| Revenue | ₹62,000 | ₹1,00,000 |
-| Renewals | 4 | 10 |
-
-📊 Why:
-- **6 fewer renewals** (4 vs 10)
-- **12 plans ended and were not renewed**
-
-✅ What to do:
-1. Members → filter Expiring: call the members whose plans end this week.
-2. WhatsApp → turn on expiry reminders so renewals go out by themselves.
-FOLLOW_UPS: Who should I call today to renew? | Who owes dues?
-
-Always end with one last line, exactly in this form, with 2 or 3 short follow-up questions the owner may ask next
-(in the same language as the reply):
-FOLLOW_UPS: <question> | <question> | <question>
+Always end with one last line starting with FOLLOW_UPS: and 2 or 3 short follow-up questions the owner may ask next,
+separated by |, in the same language as the reply. For example:
+FOLLOW_UPS: Who owes dues? | How do I add staff? | When is my gym busiest?
 """
 
 SUGGESTED = ["Why did my revenue change this month?", "Who owes dues?", "Who hasn't come in 2 weeks?",
@@ -133,6 +120,20 @@ TOPICS = [
 FOLLOW_DEFAULT = {"how_to": ["How do I record a payment?", "How do members pay by UPI?"],
                   "members": ["Who owes dues?", "Who hasn't come in 2 weeks?", "Who should I call today to renew?"],
                   "numbers": ["Who should I call today to renew?", "How can I improve my gym score?"]}
+
+
+_PLACEHOLDER = re.compile(r"<[^<>\n]{0,160}?(sentence|bullet|step|question|emoji|number|table|section|idea|fact|answer)[^<>\n]{0,160}?>", re.I)
+
+
+def clean_reply(text_: str) -> str:
+    """The model sometimes copies a shape description like "<one plain sentence …>": remove it, keep the rest."""
+    out = []
+    for line in (text_ or "").splitlines():
+        stripped = _PLACEHOLDER.sub("", line)
+        if line.strip() and not stripped.strip(" -•*:|"):
+            continue  # the line was only a placeholder
+        out.append(stripped.rstrip())
+    return "\n".join(out).strip()
 
 
 def _readable(obj):
@@ -382,7 +383,7 @@ def ask(body: AskIn, ctx: GymCtx = Depends(perm_ctx("payments.view")), db: Sessi
                        topic=topic, provider=provider, ms=ms)
     db.add(log)
     db.commit()
-    shown, follow = split_follow_ups(answer)
+    shown, follow = split_follow_ups(clean_reply(answer))
     if not shown:  # the model sent only follow-ups (or nothing usable): answer from the numbers instead
         shown, provider = plain_answer(raw, body.question), "numbers"
     if not links:

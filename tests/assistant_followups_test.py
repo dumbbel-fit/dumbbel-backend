@@ -5,7 +5,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from app.routers.assistant import plain_answer  # noqa: E402
+from app.routers.assistant import SYSTEM, clean_reply, plain_answer  # noqa: E402
 from app.services.assistant_facts import split_follow_ups  # noqa: E402
 
 fails = []
@@ -30,5 +30,8 @@ b, f = split_follow_ups("FOLLOW_UPS: one? | two?")
 expect("only follow-ups → empty answer (the API then answers from the numbers)", b, "")
 ideas = plain_answer({"numbers": {"members_not_visited_10_days": 12, "expiring_next_7_days": 5}, "score": {}}, "How can I get more new members?")
 expect("growth question gets ideas, not a how-to line", ("Ideas that fit" in ideas, "**12**" in ideas), (True, True))
+b, f = split_follow_ups(clean_reply("<one plain sentence that answers directly, key number in **bold**>\n\nHow to record a payment:\n1. Go to **Payments**.\nFOLLOW_UPS: How do I void? | Who owes?"))
+expect("copied template line removed, real answer kept", b, "How to record a payment:\n1. Go to **Payments**.")
+expect("instructions have no <placeholder> to copy", "<" in SYSTEM, False)
 print("\nFAILS:", fails or "none")
 sys.exit(1 if fails else 0)
