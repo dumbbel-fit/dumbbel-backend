@@ -117,7 +117,12 @@ LISTS = [
 ]
 
 
-def list_answer(db: Session, gym, question: str) -> tuple[str, list] | None:
+def _table(title: str, columns: list[str], rows: list[list], more: int = 0, align: list[str] | None = None) -> dict:
+    return {"title": title, "columns": columns, "rows": rows, "more": more, "align": align or ["left"] + ["right"] * (len(columns) - 1)}
+
+
+def list_answer(db: Session, gym, question: str) -> tuple[str, list, list] | None:
+    """Member lists, made here from the gym's records → (short text, links, tables). Names never go to the AI."""
     q = question.lower()
     if any(w in q for w in HOWTO):
         return None
@@ -129,46 +134,50 @@ def list_answer(db: Session, gym, question: str) -> tuple[str, list] | None:
     if kind == "dues":
         ids = [r[0] for r in rows("SELECT id FROM gym_members WHERE gym_id=:g AND status='active'")]
         st = load_states(db, gym, ids) if ids else {}
-        owing = sorted(((mid, s.due_paise) for mid, s in st.items() if s.due_paise > 0), key=lambda x: -x[1])
+        owing = sorted(((mid, s.due_paise, s) for mid, s in st.items() if s.due_paise > 0), key=lambda x: -x[1])
         if not owing:
-            return "Nobody owes you anything right now. Every plan is fully paid.", [("Open payments", "/admin/payments")]
+            return "✅ Nobody owes you anything right now — every plan is fully paid.", [("Open payments", "/admin/payments")], []
         names = dict(rows("SELECT id, display_name FROM gym_members WHERE gym_id=:g"))
-        top = owing[:12]
-        out = f"**{len(owing)} member{'s' if len(owing) != 1 else ''}** owe **{rupees(sum(d for _, d in owing))}** in total.\n\n" + \
-            "\n".join(f"- {names.get(m, 'Member')} · **{rupees(d)}**" for m, d in top)
-        if len(owing) > len(top):
-            out += f"\n- …and {len(owing) - len(top)} more"
-        out += "\n\nOpen a member to record the payment, or send them a UPI request so they pay from the app."
-        return out, [("See everyone with dues", "/admin/members?status=dues")]
+        body = [[names.get(m, "Member"), (s.current.plan_name if s.current else "—"), rupees(d)] for m, d, s in owing[:15]]
+        txt = (f"💰 **{len(owing)} member{'s' if len(owing) != 1 else ''}** owe **{rupees(sum(d for _, d, _ in owing))}** in total."
+               "\n\n👉 Open a member to record the payment, or send a UPI request so they pay from the app.")
+        return txt, [("See everyone with dues", "/admin/members?status=dues")], [
+            _table("Members with dues", ["Member", "Plan", "Owes"], body, max(0, len(owing) - 15), ["left", "left", "right"])]
     if kind == "away":
         r = rows("""SELECT gm.display_name, gm.last_checkin_at FROM gym_members gm
                     WHERE gm.gym_id=:g AND gm.status='active' AND (gm.last_checkin_at IS NULL OR gm.last_checkin_at < :c)
                     AND EXISTS (SELECT 1 FROM memberships m WHERE m.member_id = gm.id AND m.state <> 'cancelled' AND m.start_date <= :d AND m.end_date >= :d)
-                    ORDER BY gm.last_checkin_at IS NULL, gm.last_checkin_at LIMIT 12""", c=now - timedelta(days=14), d=td)
+                    ORDER BY gm.last_checkin_at IS NULL, gm.last_checkin_at""", c=now - timedelta(days=14), d=td)
         if not r:
-            return "Every member with an active plan has come in during the last 2 weeks. Nice!", []
-        out = "Members with an active plan who haven’t come in for 2+ weeks:\n\n" + "\n".join(
-            f"- {n} · {'never checked in' if t is None else 'last came ' + t.strftime('%d %b')}" for n, t in r)
-        out += "\n\nA short “we miss you” call or WhatsApp often brings them back before they stop renewing."
-        return out, [("Open “Away 14+ days”", "/admin/members?status=away")]
+            return "🎉 Every member with an active plan has come in during the last 2 weeks.", [], []
+        body = [[n, "never checked in" if t is None else t.strftime("%d %b"),
+                 "—" if t is None else f"{(td - t.date()).days} days"] for n, t in r[:15]]
+        txt = (f"😴 **{len(r)} member{'s' if len(r) != 1 else ''}** with an active plan haven’t come in for 2+ weeks."
+               "\n\n👉 A short “we miss you” call or WhatsApp often brings them back before they stop renewing.")
+        return txt, [("Open “Away 14+ days”", "/admin/members?status=away")], [
+            _table("Haven’t come in 2+ weeks", ["Member", "Last came", "Away for"], body, max(0, len(r) - 15), ["left", "left", "right"])]
     if kind == "new":
-        r = rows("""SELECT display_name, created_at FROM gym_members WHERE gym_id=:g AND status='active' AND source<>'import'
-                    AND created_at >= :s ORDER BY created_at DESC LIMIT 15""", s=local_midnight_utc(td.replace(day=1), gym.timezone))
+        r = rows("""SELECT gm.display_name, gm.created_at,
+                           (SELECT m.plan_name FROM memberships m WHERE m.member_id = gm.id ORDER BY m.created_at DESC LIMIT 1)
+                    FROM gym_members gm WHERE gm.gym_id=:g AND gm.status='active' AND gm.source<>'import'
+                    AND gm.created_at >= :s ORDER BY gm.created_at DESC""", s=local_midnight_utc(td.replace(day=1), gym.timezone))
         if not r:
-            return "No new members have joined this month yet.", [("Add a member", "/admin/members")]
-        return (f"**{len(r)}** new member{'s' if len(r) != 1 else ''} this month:\n\n" + "\n".join(f"- {n} · joined {t.strftime('%d %b')}" for n, t in r),
-                [("Open “New this month”", "/admin/members?status=new_month")])
+            return "🆕 No new members have joined this month yet.", [("Add a member", "/admin/members")], []
+        body = [[n, p or "—", t.strftime("%d %b")] for n, t, p in r[:15]]
+        return (f"🆕 **{len(r)}** new member{'s' if len(r) != 1 else ''} joined this month.",
+                [("Open “New this month”", "/admin/members?status=new_month")],
+                [_table("Joined this month", ["Member", "Plan", "Joined"], body, max(0, len(r) - 15), ["left", "left", "right"])])
     if kind == "today":
-        r = rows("""SELECT gm.display_name, MIN(c.at) FROM checkins c JOIN gym_members gm ON gm.id = c.member_id
+        r = rows("""SELECT gm.display_name, MIN(c.at), COUNT(*) FROM checkins c JOIN gym_members gm ON gm.id = c.member_id
                     WHERE c.gym_id=:g AND c.local_date=:d AND c.result='success' GROUP BY gm.id, gm.display_name ORDER BY 2""", d=td)
         if not r:
-            return "Nobody has checked in yet today.", [("Open check-ins", "/admin/checkins")]
+            return "🕒 Nobody has checked in yet today.", [("Open check-ins", "/admin/checkins")], []
+        from datetime import timezone as _tz
         from zoneinfo import ZoneInfo
         z = ZoneInfo(gym.timezone or "Asia/Kolkata")
-        from datetime import timezone as _tz
-        return (f"**{len(r)}** member{'s' if len(r) != 1 else ''} checked in today:\n\n" + "\n".join(
-            f"- {n} · {t.replace(tzinfo=_tz.utc).astimezone(z).strftime('%I:%M %p').lstrip('0')}" for n, t in r[:20]),
-            [("Open today’s check-ins", "/admin/checkins")])
+        body = [[n, t.replace(tzinfo=_tz.utc).astimezone(z).strftime("%I:%M %p").lstrip("0")] for n, t, _ in r[:25]]
+        return (f"🏋️ **{len(r)}** member{'s' if len(r) != 1 else ''} checked in today.", [("Open today’s check-ins", "/admin/checkins")],
+                [_table("Checked in today", ["Member", "Came in at"], body, max(0, len(r) - 25))])
     if kind == "birthday":
         r = rows("""SELECT gm.display_name, u.dob FROM gym_members gm JOIN users u ON u.id = gm.user_id
                     WHERE gm.gym_id=:g AND gm.status='active' AND u.dob IS NOT NULL""")
@@ -180,21 +189,23 @@ def list_answer(db: Session, gym, question: str) -> tuple[str, list] | None:
                 except ValueError:
                     d = dob.replace(year=yr, day=28)
                 if 0 <= (d - td).days <= 7:
-                    soon.append((d, n))
+                    soon.append((d, n, yr - dob.year))
                     break
         if not soon:
-            return "No member birthdays in the next 7 days (only members who added their date of birth are counted).", []
+            return "🎂 No member birthdays in the next 7 days (only members who added their date of birth are counted).", [], []
         soon.sort()
-        return ("Birthdays in the next 7 days:\n\n" + "\n".join(f"- {n} · {'today' if d == td else d.strftime('%d %b')}" for d, n in soon)
-                + "\n\nA birthday wish on WhatsApp is a lovely touch."), []
+        body = [[n, "Today 🎉" if d == td else d.strftime("%a, %d %b"), f"{age}"] for d, n, age in soon]
+        return ("🎂 Birthdays coming up this week — a wish on WhatsApp is a lovely touch.", [],
+                [_table("Birthdays in the next 7 days", ["Member", "Birthday", "Turns"], body, 0, ["left", "left", "right"])])
     if kind == "frozen":
-        r = rows("""SELECT gm.display_name, f.to_date FROM membership_freezes f JOIN memberships m ON m.id = f.membership_id
+        r = rows("""SELECT gm.display_name, m.plan_name, f.to_date, f.reason FROM membership_freezes f JOIN memberships m ON m.id = f.membership_id
                     JOIN gym_members gm ON gm.id = m.member_id WHERE m.gym_id=:g AND gm.status='active' AND f.ended_at IS NULL
                     AND f.from_date <= :d AND (f.to_date IS NULL OR f.to_date >= :d) ORDER BY f.to_date""", d=td)
         if not r:
-            return "No memberships are frozen right now.", []
-        return ("Frozen right now:\n\n" + "\n".join(f"- {n} · {'until ' + t.strftime('%d %b') if t else 'until they come back'}" for n, t in r),
-                [("Open Frozen", "/admin/members?status=frozen")])
+            return "❄️ No memberships are frozen right now.", [], []
+        body = [[n, p, (rs or "other").capitalize(), t.strftime("%d %b") if t else "open"] for n, p, t, rs in r]
+        return (f"❄️ **{len(r)}** membership{'s are' if len(r) != 1 else ' is'} frozen right now.", [("Open Frozen", "/admin/members?status=frozen")],
+                [_table("Frozen now", ["Member", "Plan", "Reason", "Until"], body, 0, ["left", "left", "left", "right"])])
     return None
 
 

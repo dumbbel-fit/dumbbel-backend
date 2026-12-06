@@ -62,7 +62,11 @@ Rules:
 - Reply in the same language and style as the question: English → English; Hindi or Hinglish → Hinglish (Roman letters);
   Telugu → Telugu (or Tenglish if they wrote in Roman letters).
 - Money stays as written in GYM DATA (₹1,23,000).
-- No tables, no "#" headings, no greetings, no sign-off, no labels like "Answer:".
+- Make it easy to scan: start the first line with one fitting emoji (📈 📉 💰 👥 🔁 📅 🏋️ ✅ ⚠️). Section labels get an emoji:
+  "📊 Why:", "✅ What to do:", "💡 Ideas:". Use at most one more emoji per bullet, never more.
+- When comparing 2+ numbers side by side (this month vs last month, plans, months), add a small markdown table
+  (| col | col |, a header row, max 6 rows, short cells). Otherwise no tables.
+- No "#" headings, no greetings, no sign-off, no labels like "Answer:".
 - You do not have member names or phone numbers. For lists of people, tell them to ask here "Who owes dues?", "Who hasn't
   come in 2 weeks?", "Who should I call to renew?", "Who came today?", or use the Members list and its filters.
 
@@ -71,12 +75,14 @@ Pick the shape that fits the question:
 A) "How do I… / Where is…" → only numbered steps from the GUIDE (2 to 6 steps), naming the exact menu and buttons.
 
 B) "Why / what happened / how is my gym doing" → exactly:
-<one plain sentence that answers directly, key number in **bold**>
+<emoji + one plain sentence that answers directly, key number in **bold**>
 
-Why:
+<optional small table comparing the main numbers>
+
+📊 Why:
 - <2 to 4 bullets, each one fact from GYM DATA with its number in **bold**; things that hurt first>
 
-What to do:
+✅ What to do:
 1. <1 to 3 short steps, each naming the exact place in the dashboard from the GUIDE>
 
 C) A quick number ("how much today", "how many members", "busiest time") → one or two sentences with the number in
@@ -84,6 +90,23 @@ C) A quick number ("how much today", "how many members", "busiest time") → one
 
 D) Ideas and advice ("how do I get more members", "offer ideas", "how to increase renewals") → 3 to 5 numbered ideas
 that fit THIS gym's numbers (mention the number that makes each idea relevant), each with how to do it in DUMBBEL if possible.
+
+Example of shape B:
+📉 Revenue is down **38%**: ₹62,000 this month against ₹1,00,000 in the same days last month.
+
+| | This month | Last month |
+|---|---|---|
+| Revenue | ₹62,000 | ₹1,00,000 |
+| Renewals | 4 | 10 |
+
+📊 Why:
+- **6 fewer renewals** (4 vs 10)
+- **12 plans ended and were not renewed**
+
+✅ What to do:
+1. Members → filter Expiring: call the members whose plans end this week.
+2. WhatsApp → turn on expiry reminders so renewals go out by themselves.
+FOLLOW_UPS: Who should I call today to renew? | Who owes dues?
 
 Always end with one last line, exactly in this form, with 2 or 3 short follow-up questions the owner may ask next
 (in the same language as the reply):
@@ -190,46 +213,53 @@ PEOPLE_CALL = ("who should i call", "whom should i call", "who to call", "call t
                "who are expiring", "whose plan", "who will expire", "list of expiring", "renew today")
 
 
-def people_answer(db: Session, gym, question: str) -> str | None:
-    """Questions about specific members are answered here, from our own database, so names never go to the AI."""
+def people_answer(db: Session, gym, question: str):
+    """Questions about specific members are answered here, from our own database, so names never go to the AI.
+    Returns (text, links, tables) or None."""
+    from app.services.assistant_facts import _table
     q = question.lower()
     td = today_in(gym.timezone)
     if _has(q, *PEOPLE_TOP):
         rows = db.execute(text("""SELECT gm.display_name, COUNT(DISTINCT c.local_date) days FROM checkins c JOIN gym_members gm ON gm.id = c.member_id
                                   WHERE c.gym_id = :g AND c.result = 'success' AND c.local_date >= :a AND gm.status = 'active'
-                                  GROUP BY gm.id, gm.display_name ORDER BY days DESC, gm.display_name LIMIT 5"""),
+                                  GROUP BY gm.id, gm.display_name ORDER BY days DESC, gm.display_name LIMIT 10"""),
                           {"g": gym.id, "a": td - timedelta(days=29)}).all()
         paid = db.execute(text("""SELECT gm.display_name, SUM(p.amount_paise) total FROM payments p JOIN gym_members gm ON gm.id = p.member_id
                                   WHERE p.gym_id = :g AND p.status = 'recorded' AND p.paid_at >= :s AND gm.status = 'active'
-                                  GROUP BY gm.id, gm.display_name ORDER BY total DESC LIMIT 3"""),
+                                  GROUP BY gm.id, gm.display_name ORDER BY total DESC LIMIT 5"""),
                           {"g": gym.id, "s": utcnow() - timedelta(days=365)}).all()
         if not rows and not paid:
-            return "There aren’t enough check-ins or payments yet to pick out your best members. Once members check in with the QR, I can show who comes the most."
-        out = []
+            return ("There aren’t enough check-ins or payments yet to pick out your best members. Once members check in with the QR, I can show who comes the most.", [], [])
+        medals = ["🥇", "🥈", "🥉"]
+        tables = []
         if rows:
-            out.append("Most regular in the last 30 days:\n" + "\n".join(f"{i + 1}. {r[0]} · {_n(int(r[1]), 'day', 'days')} at the gym" for i, r in enumerate(rows)))
+            tables.append(_table("Most regular · last 30 days", ["", "Member", "Days at the gym"],
+                                 [[medals[i] if i < 3 else str(i + 1), r[0], str(int(r[1]))] for i, r in enumerate(rows)], 0, ["left", "left", "right"]))
         if paid:
-            out.append("Paid the most in the last 12 months:\n" + "\n".join(f"- {r[0]} · {rupees(int(r[1]))}" for r in paid))
-        out.append("A quick thank-you or a small reward keeps regulars coming. Open any of them from Members to see their full history.")
-        return "\n\n".join(out)
+            tables.append(_table("Paid the most · last 12 months", ["Member", "Paid"], [[r[0], rupees(int(r[1]))] for r in paid]))
+        return ("🏆 Your best members — a quick thank-you or a small reward keeps regulars coming.", [("Open Members", "/admin/members")], tables)
     if _has(q, *PEOPLE_CALL):
-        soon = db.execute(text(f"""SELECT gm.display_name, MAX(m.end_date) e FROM memberships m JOIN gym_members gm ON gm.id = m.member_id
+        soon = db.execute(text(f"""SELECT gm.display_name, MAX(m.end_date) e, MAX(m.plan_name) FROM memberships m JOIN gym_members gm ON gm.id = m.member_id
                                    WHERE m.gym_id = :g AND m.state <> 'cancelled' AND gm.status = 'active' AND m.end_date BETWEEN :a AND :b
-                                   AND NOT {NEXT} GROUP BY gm.id, gm.display_name ORDER BY e LIMIT 10"""),
+                                   AND NOT {NEXT} GROUP BY gm.id, gm.display_name ORDER BY e LIMIT 15"""),
                           {"g": gym.id, "a": td, "b": td + timedelta(days=7)}).all()
-        lapsed = db.execute(text(f"""SELECT gm.display_name, MAX(m.end_date) e FROM memberships m JOIN gym_members gm ON gm.id = m.member_id
+        lapsed = db.execute(text(f"""SELECT gm.display_name, MAX(m.end_date) e, MAX(m.plan_name) FROM memberships m JOIN gym_members gm ON gm.id = m.member_id
                                      WHERE m.gym_id = :g AND m.state <> 'cancelled' AND gm.status = 'active' AND m.end_date BETWEEN :a AND :b
-                                     AND NOT {NEXT} GROUP BY gm.id, gm.display_name ORDER BY e DESC LIMIT 10"""),
+                                     AND NOT {NEXT} GROUP BY gm.id, gm.display_name ORDER BY e DESC LIMIT 15"""),
                             {"g": gym.id, "a": td - timedelta(days=14), "b": td - timedelta(days=1)}).all()
         if not soon and not lapsed:
-            return "Nobody’s plan ends in the next 7 days, and nobody lapsed in the last 2 weeks. Nothing to chase today."
-        out = []
+            return ("✅ Nobody’s plan ends in the next 7 days, and nobody lapsed in the last 2 weeks. Nothing to chase today.", [], [])
+        tables = []
         if soon:
-            out.append("Plan ends in the next 7 days:\n" + "\n".join(f"- {r[0]} · {'today' if r[1] == td else r[1].strftime('%d %b')}" for r in soon))
+            tables.append(_table(f"⏳ Plan ends in the next 7 days · {len(soon)}", ["Member", "Plan", "Ends"],
+                                 [[r[0], r[2], "Today ⚠️" if r[1] == td else r[1].strftime("%a, %d %b")] for r in soon], 0, ["left", "left", "right"]))
         if lapsed:
-            out.append("Ended in the last 2 weeks, not renewed:\n" + "\n".join(f"- {r[0]} · ended {r[1].strftime('%d %b')}" for r in lapsed))
-        out.append("Open them from Members → Expiring / Expired to renew. If WhatsApp is linked, expiry reminders go out by themselves.")
-        return "\n\n".join(out)
+            tables.append(_table(f"🔴 Ended, not renewed · {len(lapsed)}", ["Member", "Plan", "Ended"],
+                                 [[r[0], r[2], r[1].strftime("%d %b")] for r in lapsed], 0, ["left", "left", "right"]))
+        txt = (f"📞 Call **{len(soon) + len(lapsed)} member{'s' if len(soon) + len(lapsed) != 1 else ''}** today — "
+               + ", ".join(x for x in (f"**{len(soon)}** ending this week" if soon else "", f"**{len(lapsed)}** recently lapsed" if lapsed else "") if x)
+               + ".\n\n👉 Open them from Members → Expiring / Expired to renew. If WhatsApp is linked, expiry reminders go out by themselves.")
+        return txt, [("Open Expiring members", "/admin/members?status=expiring"), ("Open WhatsApp", "/admin/whatsapp")], tables
     return None
 
 
@@ -249,7 +279,7 @@ def plain_answer(raw: dict, question: str) -> str:
         tips.append("Ask your regulars for referrals: offer a free week or ₹200–500 off their next renewal for every friend who joins. Your most regular members are the best people to ask — ask me “Who are my best members?”.")
         tips.append("Run a short, dated offer (e.g. 15 days): a joining-fee waiver or a 3-month plan at a small discount. Create it under Membership Plans with an offer price, then share it on WhatsApp and Instagram.")
         tips.append("Put the check-in QR poster at the entrance and ask every walk-in to install the member app — members who use the app come more often and renew more.")
-        return "Here are ideas that fit your gym right now:\n\n" + "\n".join(f"{i + 1}. {t}" for i, t in enumerate(tips[:5]))
+        return "💡 Ideas that fit your gym right now:\n\n" + "\n".join(f"{i + 1}. {t}" for i, t in enumerate(tips[:5]))
     if _has(q, *HOW) and not _has(q, "score", "grade", "perform", "revenue", "income", "renewal", "attendance"):
         stop = {"how", "do", "does", "can", "the", "a", "an", "my", "i", "to", "in", "on", "for", "of", "and", "where", "is", "what",
                 "with", "from", "member", "members", "dashboard", "dumbbel", "please", "kaise", "karna", "karu"}
@@ -267,39 +297,43 @@ def plain_answer(raw: dict, question: str) -> str:
     n, s = raw["numbers"], raw["score"]
     rv, out = n["revenue"], []
     if _has(q, "revenue", "income", "money", "collection", "sales", "earning", "kamai", "paisa", "decrease", "increase", "drop", "down", "change"):
-        if rv["last_month_same_days_paise"]:
-            pc = rv["change_pct"]
-            out.append(f"Revenue so far this month is {rupees(rv['this_month_paise'])}, against {rupees(rv['last_month_same_days_paise'])} "
-                       f"in the same days last month ({'+' if pc >= 0 else ''}{pc}%).")
-        else:
-            out.append(f"Revenue so far this month is {rupees(rv['this_month_paise'])} (nothing recorded in the same days last month).")
-        out.append(f"Renewals: {_chg(n['renewals']['this_month'], n['renewals']['last_month_same_days'])}. "
-                   f"New members: {_chg(n['new_members']['this_month'], n['new_members']['last_month_same_days'])}.")
-    if _has(q, "renew", "expir", "ending", "lapse"):
-        out.append(f"Renewals this month: {_chg(n['renewals']['this_month'], n['renewals']['last_month_same_days'])}. "
-                   f"{_n(n['expiring_next_7_days'], 'plan ends', 'plans end')} in the next 7 days.")
+        pc = rv["change_pct"]
+        up = (pc or 0) >= 0
+        head = (f"{'📈' if up else '📉'} Revenue so far this month is **{rupees(rv['this_month_paise'])}**"
+                + (f", {'up' if up else 'down'} **{abs(pc)}%** on the same days last month." if rv["last_month_same_days_paise"] else " (nothing recorded in the same days last month)."))
+        tbl = ["| | This month | Last month |", "|---|---|---|",
+               f"| Revenue | {rupees(rv['this_month_paise'])} | {rupees(rv['last_month_same_days_paise'])} |",
+               f"| Renewals | {n['renewals']['this_month']} | {n['renewals']['last_month_same_days']} |",
+               f"| New members | {n['new_members']['this_month']} | {n['new_members']['last_month_same_days']} |",
+               f"| Check-ins | {n['checkins']['this_month']} | {n['checkins']['last_month_same_days']} |"]
+        out.append(head + "\n\n" + "\n".join(tbl))
+    if _has(q, "renew", "expir", "ending", "lapse") and not out:
+        out.append(f"🔁 Renewals this month: {_chg(n['renewals']['this_month'], n['renewals']['last_month_same_days'])}. "
+                   f"**{_n(n['expiring_next_7_days'], 'plan ends', 'plans end')}** in the next 7 days.")
     if _has(q, "visit", "attend", "check", "came", "coming", "absent", "inactive"):
-        out.append(f"{n['members_not_visited_10_days']} of your {n['active_members']} active members haven’t visited in the past 10 days. "
+        out.append(f"🏋️ **{n['members_not_visited_10_days']}** of your {n['active_members']} active members haven’t visited in the past 10 days. "
                    f"Check-ins: {_chg(n['checkins']['this_month'], n['checkins']['last_month_same_days'])}.")
     if _has(q, "due", "pending", "owe", "balance", "baaki"):
         d = n["dues"]
-        out.append(f"{_n(d['members'], 'member owes', 'members owe')} {rupees(d['total_paise'])} in dues. Collect from Members → filter Dues."
-                   if d["members"] else "Nobody has pending dues right now.")
-    if _has(q, "new member", "joined", "join", "new people", "acquisition"):
-        out.append(f"New members: {_chg(n['new_members']['this_month'], n['new_members']['last_month_same_days'])}.")
+        out.append(f"💰 **{_n(d['members'], 'member owes', 'members owe')}** **{rupees(d['total_paise'])}** in dues. Ask me “Who owes dues?” for the list."
+                   if d["members"] else "✅ Nobody has pending dues right now.")
+    if _has(q, "new member", "joined", "join", "new people", "acquisition") and not out:
+        out.append(f"👥 New members: {_chg(n['new_members']['this_month'], n['new_members']['last_month_same_days'])}.")
     if _has(q, "score", "improve", "better", "grade", "perform"):
         if s["score"] is None:
             out.append("There isn’t enough data yet for a gym score.")
         else:
             parts = s.get("parts", {})
             weak = min(((k, v["score"]) for k, v in parts.items() if v.get("score") is not None), key=lambda x: x[1], default=None)
-            out.append(f"Your gym score is {s['score']} ({s['grade']})." + (f" The weakest part is {weak[0].lower()} ({round(weak[1])})." if weak else ""))
+            rows_ = [f"| {k} | {round(v['score'])} |" for k, v in parts.items() if v.get("score") is not None]
+            out.append(f"⭐ Your gym score is **{s['score']}** ({s['grade']})." + (f" The weakest part is **{weak[0].lower()}** ({round(weak[1])})." if weak else "")
+                       + ("\n\n| Part | Score |\n|---|---|\n" + "\n".join(rows_) if rows_ else ""))
     if not out:
         return ("I couldn’t reach the AI just now, so I can only answer questions about your numbers (revenue, renewals, visits, dues, "
                 "new members, your gym score) or how to use the dashboard. Please try again in a minute.")
-    out.append("Next: call members whose plans end this week (Members → Expiring), collect dues (Members → Dues), "
-               "and message members who haven’t come in (Members → Away 14+ days).")
-    return " ".join(out)
+    out.append("✅ What to do:\n1. Call members whose plans end this week (Members → Expiring).\n"
+               "2. Collect dues (Members → Dues).\n3. Message members who haven’t come in (Members → Away 14+ days).")
+    return "\n\n".join(out)
 
 
 @router.get("/gyms/{gymId}/score", summary="Gym performance score (0–100) from retention, attendance, renewals, new members and collection")
@@ -332,12 +366,10 @@ def ask(body: AskIn, ctx: GymCtx = Depends(perm_ctx("payments.view")), db: Sessi
             *hist, {"role": "user", "content": body.question.strip()}]
     t0 = time.perf_counter()
     links: list = []
-    listed = list_answer(db, gym, body.question)  # member lists: answered here, names never sent to the AI
-    local = None if listed else people_answer(db, gym, body.question)
-    if listed:
-        (answer, links), provider = listed, "local"
-    elif local:
-        answer, provider = local, "local"
+    tables: list = []
+    local = list_answer(db, gym, body.question) or people_answer(db, gym, body.question)  # names never sent to the AI
+    if local:
+        (answer, links, tables), provider = local, "local"
     else:
         try:
             answer, provider = ai.ask(msgs, max_tokens=1300)
@@ -360,7 +392,7 @@ def ask(body: AskIn, ctx: GymCtx = Depends(perm_ctx("payments.view")), db: Sessi
     asked = body.question.strip().lower().rstrip("?")
     follow = [f for f in follow if f.lower().rstrip("?") != asked][:3]
     return {"id": log.id, "answer": shown, "ms": ms, "quick": provider == "numbers", "source": provider,
-            "follow_ups": follow, "links": [{"label": l, "to": t} for l, t in links]}
+            "follow_ups": follow, "links": [{"label": l, "to": t} for l, t in links], "tables": tables}
 
 
 @router.get("/gyms/{gymId}/assistant", summary="Ask DUMBBEL: is it on, and suggested questions")

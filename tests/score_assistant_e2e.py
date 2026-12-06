@@ -88,9 +88,10 @@ print("   HOW-TO:", how.replace("\n", " ")[:400])
 expect("how-to answered from the guide (Custom)", "Custom" in how or "custom" in how, True)
 expect("feedback saved", c.post(f"{B}/gyms/{G}/assistant/{a['id']}/feedback", headers=H(T), json={"helpful": True}).status_code, 204)
 
-r = c.post(f"{B}/gyms/{G}/assistant", headers=H(T), json={"question": "so who is the best member for me"}).json()["answer"]
+rb = c.post(f"{B}/gyms/{G}/assistant", headers=H(T), json={"question": "so who is the best member for me"}).json()
+r = rb["answer"] + " " + " ".join(" ".join(" ".join(map(str, row)) for row in t["rows"]) + " " + " ".join(t["columns"]) for t in rb.get("tables", []))
 print("   BEST:", r.replace("\n", " | ")[:300])
-expect("best members answered by name from our own data", any(n in r for n in names[:3]) and "day" in r, True)
+expect("best members answered by name from our own data (in a table)", any(n in r for n in names[:3]) and "Days" in r, True)
 r = c.post(f"{B}/gyms/{G}/assistant", headers=H(T), json={"question": "Who should I call today to renew?"}).json()["answer"]
 print("   CALL:", r.replace("\n", " | ")[:300])
 expect("call list answered from our own data", "Expir" in r or "renew" in r.lower(), True)
