@@ -312,7 +312,13 @@ def build_insights(db: Session, ctx: GymCtx) -> dict:
             "away": away, "today": today, "turned_away_7d": turned_away}
 
 
-INSIDE_WINDOW_MIN = 90
+def inside_window_min(gym: Gym) -> int:
+    """Same window as Live crowd and PingMe: the gym's average session length (75 min unless set)."""
+    from app.services.core import gym_settings
+    try:
+        return int(gym_settings(gym).get("avg_session_min") or 75)
+    except (TypeError, ValueError):
+        return 75
 
 
 def _sum_paid(db: Session, gym_id: str, start, end=None, exclude_import: bool = False) -> int:
@@ -329,7 +335,7 @@ def _sum_paid(db: Session, gym_id: str, start, end=None, exclude_import: bool = 
             summary="Home: numbers, “Needs attention” insights, expiring list",
             description="Money fields (`*_paise`, dues) only with payments.view. "
                         "`collected_month_paise` includes imported payments; `collected_month_excl_import_paise` doesn’t. "
-                        f"`inside_now` = members with a successful check-in in the last {INSIDE_WINDOW_MIN} min.")
+                        f"`inside_now` = members with a successful check-in in the last `avg_session_min` minutes (75 unless the gym sets it), the same count Live crowd shows.")
 def summary(ctx: GymCtx = Depends(gym_ctx), db: Session = Depends(get_db)):
     gym = ctx.gym
     data = build_insights(db, ctx)
@@ -345,9 +351,10 @@ def summary(ctx: GymCtx = Depends(gym_ctx), db: Session = Depends(get_db)):
     first_at = db.scalar(select(func.min(Checkin.at)).where(*ok_today))
     first_in = db.scalar(select(Checkin).where(*ok_today, Checkin.at == first_at).order_by(Checkin.at).limit(1)) \
         if first_at is not None else None
+    inside_win = inside_window_min(gym)
     inside_now = db.scalar(select(func.count(func.distinct(Checkin.member_id))).where(
         Checkin.gym_id == gym.id, Checkin.result == "success",
-        Checkin.at >= now - timedelta(minutes=INSIDE_WINDOW_MIN))) or 0
+        Checkin.at >= now - timedelta(minutes=inside_win))) or 0
     m_first = today.replace(day=1)
     status_counts = Counter(states[m.id].status for m, _ in data["rows"])
     expiring_7d = sum(1 for m, _ in data["rows"] if states[m.id].current and states[m.id].status in LIVE
@@ -362,7 +369,7 @@ def summary(ctx: GymCtx = Depends(gym_ctx), db: Session = Depends(get_db)):
     renewals_month = sum(1 for mid, created in month_ms if first_plan.get(mid) is not None and first_plan[mid] < created)
     numbers = {"active_members": len(data["live"]), "total_members": len(data["rows"]),
                "checkins_today": checkins_today, "visits_today": visits_today, "inside_now": inside_now,
-               "inside_now_window_min": INSIDE_WINDOW_MIN,
+               "inside_now_window_min": inside_win,
                "new_members_month": new_members_month, "renewals_month": renewals_month,
                "expiring_7d": expiring_7d, "expired_count": status_counts.get("expired", 0),
                "frozen_count": status_counts.get("frozen", 0), "suspended_count": status_counts.get("suspended", 0),
