@@ -875,15 +875,11 @@ def run_expiry_automation(force: bool = False) -> int:
                                          extra={"membership_amount": rupees(states[gm.id].due_paise)})
                     queued += bool(m)
             if auto.get("away_nudge"):
-                cut = utcnow() - timedelta(days=14)
-                month = today_in(gym.timezone).strftime("%Y%m")
-                live = {gm.id for _, gm, _, _ in expiry_targets(db, gym, window=(0, 3650))}
-                for gm in db.scalars(select(GymMember).where(
-                        GymMember.gym_id == gym.id, GymMember.status == "active", GymMember.id.in_(live or [""]),
-                        or_(GymMember.last_checkin_at < cut, GymMember.last_checkin_at.is_(None)),
-                        GymMember.created_at < cut)):
+                # a few a day, longest away first, once per absence (see services/away.py)
+                from app.services.away import due_today
+                for gm, key in due_today(db, gym, cfg, s):
                     m, _ = queue_message(db, gym, gm, "away_nudge", ms=latest_membership(db, gm.id),
-                                         dedupe=f"away:{gm.id}:{month}", cfg=cfg, tpl=tpls.get("away_nudge"))
+                                         dedupe=key, cfg=cfg, tpl=tpls.get("away_nudge"))
                     queued += bool(m)
             db.commit()
     if queued:

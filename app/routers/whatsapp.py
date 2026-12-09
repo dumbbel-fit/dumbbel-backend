@@ -292,6 +292,20 @@ class SettingsIn(BaseModel):
     consent_confirmed: bool | None = None
 
 
+@router.get("/gyms/{gymId}/whatsapp/away-schedule",
+            summary="“Haven’t visited” messages: who gets one and on which day (members.view)",
+            description="Members with an active plan who came before and haven’t checked in for 14+ days, in the order they "
+                        "will be messaged: 5 a day (fixed), longest away first, one message per absence. "
+                        "`status`: scheduled · sending (in the outbox now) · sent_today. `paused_reason` is set when nothing "
+                        "will go out (e.g. the gym rarely scans check-ins).")
+def away_schedule(ctx: GymCtx = Depends(perm_ctx(VIEW)), db: Session = Depends(get_db)):
+    from app.services.away import away_schedule as build
+    cfg = wa.get_config(db, ctx.gym.id)
+    out = build(db, ctx.gym, cfg, wa.wa_settings(cfg))
+    out["connected"] = wa.is_connected(cfg)
+    return out
+
+
 @router.patch("/gyms/{gymId}/whatsapp/settings", summary="Automation settings (settings.manage)")
 def patch_settings(body: SettingsIn, ctx: GymCtx = Depends(perm_ctx(MANAGE)), db: Session = Depends(get_db)):
     cfg = wa.get_config(db, ctx.gym.id)
