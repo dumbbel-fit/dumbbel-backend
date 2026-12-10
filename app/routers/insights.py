@@ -773,6 +773,85 @@ def impact(rng: Range = Query("30d", alias="range"), refresh: bool = False, admi
     return cached(f"ins:impact:{rng}", refresh, lambda: build_impact(db, rng))
 
 
+EVENT_LABEL = {"expiry_reminder": "Expiring soon", "expired": "Plan ended", "away_nudge": "Haven't visited"}
+
+
+def _mask(phone: str | None) -> str:
+    d = "".join(c for c in (phone or "") if c.isdigit())
+    return f"+{d[:-10]} {d[-10:-8]}xxxx{d[-4:]}" if len(d) >= 10 else ""
+
+
+def build_impact_renewals(db: Session, rng: str, gym_id: str | None) -> dict:
+    """One row per membership counted in “Renewed after a WhatsApp reminder” (same rule as build_impact), joined to
+    the message that came closest before it."""
+    td = today_ist()
+    s = utc_start(td - timedelta(days=RANGES[rng] - 1))
+    p = {"s": s}
+    one = ""
+    if gym_id:
+        p["g"], one = gym_id, "AND w.gym_id = :g"
+    raw = rows(db, f"""SELECT * FROM (
+          SELECT m.id membership_id, m.gym_id, m.member_id, m.plan_name, m.start_date, m.end_date, m.created_at renewed_at,
+                 m.source, {VALUE} value_paise,
+                 w.id message_id, w.event, w.status msg_status, w.`trigger` msg_trigger, w.created_at message_at,
+                 w.delivered_at, w.read_at,
+                 ROW_NUMBER() OVER (PARTITION BY m.id ORDER BY w.created_at DESC) rn
+          FROM wa_messages w
+          JOIN memberships m ON m.member_id = w.member_id AND m.gym_id = w.gym_id AND m.state <> 'cancelled'
+               AND m.created_at > w.created_at AND m.created_at <= DATE_ADD(w.created_at, INTERVAL 14 DAY)
+          LEFT JOIN plans pl ON pl.id = m.plan_id
+          WHERE w.created_at >= :s AND w.event IN ('expiry_reminder','expired','away_nudge')
+                AND w.status IN ('sent','delivered','read') {one}) x WHERE x.rn = 1
+        ORDER BY x.renewed_at DESC""", **p)
+    ms_ids = [r["membership_id"] for r in raw] or [""]
+    mem_ids = list({r["member_id"] for r in raw}) or [""]
+    gyms = {g["id"]: g for g in gym_base(db, ("active", "suspended", "pending", "rejected"))}
+    q = lambda sql, **k: [dict(r._mapping) for r in db.execute(text(sql), k)]  # noqa: E731
+    people = {r["id"]: r for r in q("""SELECT gm.id, gm.display_name, gm.member_code, u.phone FROM gym_members gm
+                                        JOIN users u ON u.id = gm.user_id WHERE gm.id IN :ids""", ids=tuple(mem_ids))}
+    via_link = {r["result_membership_id"] for r in q("SELECT result_membership_id FROM renewal_tokens WHERE result_membership_id IN :ids",
+                                                     ids=tuple(ms_ids))}
+    paid = {r["membership_id"]: int(r["v"]) for r in q("""SELECT membership_id, COALESCE(SUM(amount_paise),0) v FROM payments
+                                                          WHERE status='recorded' AND membership_id IN :ids GROUP BY membership_id""",
+                                                       ids=tuple(ms_ids))}
+    before = {r["id"]: r["prev_end"] for r in q("""SELECT m.id, (SELECT MAX(o.end_date) FROM memberships o WHERE o.member_id = m.member_id
+                                                    AND o.id <> m.id AND o.state <> 'cancelled' AND o.created_at < m.created_at) prev_end
+                                                   FROM memberships m WHERE m.id IN :ids""", ids=tuple(ms_ids))}
+    out = []
+    for r in raw:
+        g = gyms.get(r["gym_id"], {})
+        pe = people.get(r["member_id"], {})
+        gap_h = (r["renewed_at"] - r["message_at"]).total_seconds() / 3600
+        prev_end = before.get(r["membership_id"])
+        out.append({
+            "membership_id": r["membership_id"], "gym_id": r["gym_id"], "gym": g.get("name", ""), "city": g.get("city") or "",
+            "member_id": r["member_id"], "member": pe.get("display_name", ""), "member_code": pe.get("member_code", ""),
+            "phone": _mask(pe.get("phone")),
+            "message": EVENT_LABEL.get(r["event"], r["event"]), "event": r["event"], "message_at": iso(r["message_at"]),
+            "message_status": r["msg_status"], "sent_by": "Automatic" if r["msg_trigger"] == "auto" else "Staff (by hand)",
+            "renewed_at": iso(r["renewed_at"]), "hours_after": round(gap_h, 1), "days_after": round(gap_h / 24, 1),
+            "plan": r["plan_name"], "start_date": r["start_date"].isoformat(), "end_date": r["end_date"].isoformat(),
+            "value_paise": int(r["value_paise"] or 0), "paid_paise": paid.get(r["membership_id"], 0),
+            "via_link": r["membership_id"] in via_link,
+            "how": "Renewal link in the message" if r["membership_id"] in via_link else
+                   ("Member app" if r["source"] == "app" else "At the desk"),
+            "kind": "Renewal" if prev_end else "First plan",
+            "previous_plan_ended": prev_end.isoformat() if prev_end else None,
+        })
+    tot = lambda k: sum(x[k] for x in out)  # noqa: E731
+    return {"range": rng, "gym_id": gym_id, "count": len(out), "value_paise": tot("value_paise"), "paid_paise": tot("paid_paise"),
+            "via_link": sum(1 for x in out if x["via_link"]), "rows": out,
+            "rule": "A membership bought within 14 days after a reminder (expiring soon, plan ended or haven't visited) that "
+                    "was sent to that member. Each membership is listed once, against the closest message before it. "
+                    "Value is the plan price; paid is what's been recorded against it so far. Test gyms are left out."}
+
+
+@router.get("/impact/renewals", summary="Raw rows: every membership bought after a WhatsApp reminder")
+def impact_renewals(rng: Range = Query("30d", alias="range"), gym_id: str | None = None, refresh: bool = False,
+                    admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    return cached(f"ins:impact-rows:{rng}:{gym_id or '-'}", refresh, lambda: build_impact_renewals(db, rng, gym_id))
+
+
 # =====================================================================================================
 # 7. Demand map
 # =====================================================================================================
