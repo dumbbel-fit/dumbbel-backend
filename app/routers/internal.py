@@ -295,6 +295,31 @@ def remove_admin(userId: str, admin: User = Depends(platform_admin), db: Session
     return Response(status_code=204)
 
 
+# ---------------- festival dashboard themes ----------------
+class FestivalIn(BaseModel):
+    enabled: bool
+    festival: str = Field("christmas", min_length=1, max_length=40)
+    greeting: str | None = Field(None, max_length=80)
+
+
+@router.get("/festival", summary="Get current festival effect setting and available festivals")
+def get_console_festival(admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.services.festival import FESTIVALS, get_festival
+    return {**get_festival(db, use_cache=False), "festivals": FESTIVALS}
+
+
+@router.put("/festival", summary="Enable, disable or switch the festival effect on gym dashboards")
+def update_console_festival(body: FestivalIn, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.services.festival import FESTIVALS, FESTIVAL_KEYS, set_festival
+    if body.festival not in FESTIVAL_KEYS:
+        raise validation({"festival": f"Unknown festival '{body.festival}'."})
+    res = set_festival(db, enabled=body.enabled, festival=body.festival, greeting=body.greeting, user_id=admin.id)
+    audit(db, None, admin.id, "platform.festival", "platform_setting", "festival_theme",
+          f"{'Enabled' if body.enabled else 'Disabled'} {body.festival} dashboard effect", None, res)
+    db.commit()
+    return {**res, "festivals": FESTIVALS}
+
+
 # ---------------- uploads ----------------
 LIMITS = {"member_photo": ({"image/jpeg", "image/png", "image/webp"}, 10 * 1024 * 1024),
           "gym_logo": ({"image/jpeg", "image/png", "image/webp"}, 10 * 1024 * 1024),

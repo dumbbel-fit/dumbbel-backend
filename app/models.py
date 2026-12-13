@@ -874,3 +874,12 @@ class StepDay(Base):
     created_at = created()
     updated_at = updated()
     __table_args__ = (UniqueConstraint("user_id", "day", name="uq_step_day"),)
+
+
+class PlatformSetting(Base):
+    """Global platform settings controlled from the executive console (e.g. seasonal/festival dashboard effects)."""
+    __tablename__ = "platform_settings"
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value = mapped_column(JSON, nullable=True)
+    updated_by: Mapped[str | None] = mapped_column(String(36))
+    updated_at = updated()

@@ -110,3 +110,9 @@ def config():
                          or ((settings.firebase_web_app_id or "").split(":")[1] if (settings.firebase_web_app_id or "").count(":") >= 2 else None),
                          "storageBucket": settings.firebase_storage_bucket
                          or (f"{settings.firebase_project_id}.firebasestorage.app" if settings.firebase_project_id else None)}}
+
+
+@public.get("/festival", summary="Active platform festival effect for gym dashboards")
+def public_festival(db: Session = Depends(get_db)):
+    from app.services.festival import get_festival
+    return get_festival(db)
