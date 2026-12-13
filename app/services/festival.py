@@ -49,7 +49,7 @@ def get_festival(db: Session, *, use_cache: bool = True) -> dict:
     except Exception:
         pass
     if use_cache:
-        cache.set(CACHE_KEY, json.dumps(out), ttl=CACHE_TTL)
+        cache.set(CACHE_KEY, json.dumps(out), ex=CACHE_TTL)
     return out
 
 
@@ -67,5 +67,5 @@ def set_festival(db: Session, *, enabled: bool, festival: str, greeting: str | N
         db.add(row)
     db.commit()
     out = {**payload, "updated_at": iso(now)}
-    cache.set(CACHE_KEY, json.dumps(out), ttl=CACHE_TTL)
+    cache.set(CACHE_KEY, json.dumps(out), ex=CACHE_TTL)
     return out
