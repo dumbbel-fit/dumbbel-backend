@@ -238,7 +238,7 @@ def build_insights(db: Session, ctx: GymCtx) -> dict:
     away_cut = local_midnight_utc(today - timedelta(days=14), gym.timezone)
     live = [(m, u, states[m.id]) for m, u in rows if states[m.id].status in LIVE]
 
-    renew = [(m, u, s) for m, u, s in live if s.current and today <= s.current.end_date <= today + timedelta(days=7)]
+    renew = [(m, u, s) for m, u, s in live if s.current and s.status == "expiring"]
     v7 = _visits_last(db, gym.id, today - timedelta(days=6), [m.id for m, _, _ in renew])
     likely = sum(1 for m, _, _ in renew if v7.get(m.id, 0) >= 3)
     plan_price = {p.id: p.price_paise for p in db.scalars(select(Plan).where(Plan.gym_id == gym.id))}
@@ -357,17 +357,21 @@ def summary(ctx: GymCtx = Depends(gym_ctx), db: Session = Depends(get_db)):
         Checkin.at >= now - timedelta(minutes=inside_win))) or 0
     m_first = today.replace(day=1)
     status_counts = Counter(states[m.id].status for m, _ in data["rows"])
-    expiring_7d = sum(1 for m, _ in data["rows"] if states[m.id].current and states[m.id].status in LIVE
-                      and (states[m.id].current.end_date - today).days <= 7)
+    active_members = status_counts.get("active", 0) + status_counts.get("expiring", 0)
+    expiring_7d = status_counts.get("expiring", 0)
     month_start_utc = local_midnight_utc(m_first, gym.timezone)
+    day_end_utc = local_midnight_utc(today + timedelta(days=1), gym.timezone)
     new_members_month = db.scalar(select(func.count()).select_from(GymMember).where(
-        GymMember.gym_id == gym.id, GymMember.created_at >= month_start_utc, GymMember.source != "import")) or 0
-    month_ms = db.execute(select(Membership.member_id, Membership.created_at).where(
-        Membership.gym_id == gym.id, Membership.created_at >= month_start_utc, Membership.source == "manual",
-        Membership.state != "cancelled")).all()
-    first_plan = first_plan_at(db, [mid for mid, _ in month_ms])
-    renewals_month = sum(1 for mid, created in month_ms if first_plan.get(mid) is not None and first_plan[mid] < created)
-    numbers = {"active_members": len(data["live"]), "total_members": len(data["rows"]),
+        GymMember.gym_id == gym.id, GymMember.status == "active",
+        GymMember.created_at >= month_start_utc, GymMember.source != "import")) or 0
+    month_ms = db.execute(select(Membership.member_id, Membership.created_at)
+                          .join(GymMember, GymMember.id == Membership.member_id)
+                          .where(Membership.gym_id == gym.id, GymMember.status == "active",
+                                 Membership.created_at >= month_start_utc, Membership.source != "import",
+                                 Membership.state != "cancelled")).all()
+    first_plan = first_plan_at(db, list({mid for mid, _ in month_ms}))
+    renewals_month = len({mid for mid, created in month_ms if first_plan.get(mid) is not None and first_plan[mid] < created})
+    numbers = {"active_members": active_members, "total_members": len(data["rows"]),
                "checkins_today": checkins_today, "visits_today": visits_today, "inside_now": inside_now,
                "inside_now_window_min": inside_win,
                "new_members_month": new_members_month, "renewals_month": renewals_month,
@@ -377,18 +381,18 @@ def summary(ctx: GymCtx = Depends(gym_ctx), db: Session = Depends(get_db)):
                "dues_count": len(data["dues"]), "dues_members": len(data["dues"]),
                "plan_denied_today": plan_denied_today, "expired_tried_7d": len(data["turned_away_7d"]),
                "pt_members": sum(1 for m, _ in data["rows"] if m.pt_enabled),
-               "pt_active_members": sum(1 for m, _ in data["rows"] if m.pt_enabled and states[m.id].status in LIVE)}
+               "pt_active_members": sum(1 for m, _ in data["rows"] if m.pt_enabled and states[m.id].status in ("active", "expiring"))}
     if ctx.can_pay:
         day_start = local_midnight_utc(today, gym.timezone)
         lw_start = local_midnight_utc(today - timedelta(days=7), gym.timezone)
         numbers.update({
-            "collected_month_paise": _sum_paid(db, gym.id, month_start_utc),
-            "collected_month_excl_import_paise": _sum_paid(db, gym.id, month_start_utc, exclude_import=True),
-            "today_collected_paise": _sum_paid(db, gym.id, day_start),
+            "collected_month_paise": _sum_paid(db, gym.id, month_start_utc, day_end_utc),
+            "collected_month_excl_import_paise": _sum_paid(db, gym.id, month_start_utc, day_end_utc, exclude_import=True),
+            "today_collected_paise": _sum_paid(db, gym.id, day_start, day_end_utc),
             "last_week_same_day_paise": _sum_paid(db, gym.id, lw_start, lw_start + timedelta(days=1)),
             "last_week_same_time_paise": _sum_paid(db, gym.id, lw_start, now - timedelta(days=7)),
             "dues_paise": sum(s.due_paise for *_, s in data["dues"]),
-            "pt_fees_paise": sum(m.pt_fee_paise or 0 for m, _ in data["rows"] if m.pt_enabled and states[m.id].status in LIVE),
+            "pt_fees_paise": sum(m.pt_fee_paise or 0 for m, _ in data["rows"] if m.pt_enabled and states[m.id].status in ("active", "expiring")),
             "upi_to_verify": db.scalar(select(func.count()).select_from(UpiPaymentRequest).where(
                 UpiPaymentRequest.gym_id == gym.id, or_(UpiPaymentRequest.status == "claimed", and_(
                     UpiPaymentRequest.auto_confirmed.is_(True), UpiPaymentRequest.status == "verified",
@@ -398,7 +402,7 @@ def summary(ctx: GymCtx = Depends(gym_ctx), db: Session = Depends(get_db)):
     for m, u in data["rows"]:
         st = states[m.id]
         c = st.current
-        if c and st.status != "cancelled" and today - timedelta(days=10) <= c.end_date <= today + timedelta(days=7):
+        if c and st.status in ("expiring", "expired") and today - timedelta(days=10) <= c.end_date <= today + timedelta(days=7):
             it = {"member_id": m.id, "name": m.display_name, "phone": u.phone, "member_code": m.member_code,
                   "plan_name": c.plan_name, "end_date": c.end_date.isoformat(), "days_left": days_left(c, st.status, today),
                   "status": st.status, "photo_url": public_url(u.photo_url)}

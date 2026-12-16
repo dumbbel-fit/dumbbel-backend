@@ -96,7 +96,7 @@ def score_parts(db: Session, gym, td: date | None = None) -> dict:
                                     COALESCE(SUM(LEAST(m.price_paise,
                                         COALESCE((SELECT SUM(p.amount_paise) FROM payments p WHERE p.membership_id = m.id AND p.status = 'recorded'), 0)
                                       + COALESCE((SELECT SUM(c.amount_paise) FROM credit_applications c WHERE c.membership_id = m.id AND c.reversed_at IS NULL), 0))), 0) got
-                             FROM memberships m WHERE m.gym_id = :g AND m.state <> 'cancelled' AND m.source = 'manual'
+                             FROM memberships m WHERE m.gym_id = :g AND m.state <> 'cancelled' AND m.source <> 'import'
                              AND m.price_paise > 0 AND m.start_date BETWEEN :a AND :b"""), {"g": g, "a": td - timedelta(days=59), "b": td}).one()
     n, billed, got = int(row[0]), int(row[1]), int(row[2])
     out["collection"] = {"rate_pct": _pct(got, billed), "plans": n, "billed_paise": billed, "collected_paise": got,
@@ -104,7 +104,7 @@ def score_parts(db: Session, gym, td: date | None = None) -> dict:
 
     # acquisition: new (not imported) members in the last 30 days vs the active base
     active = _live_members(db, g, td)
-    new = _one(db, "SELECT COUNT(*) FROM gym_members WHERE gym_id = :g AND source <> 'import' AND created_at >= :s",
+    new = _one(db, "SELECT COUNT(*) FROM gym_members WHERE gym_id = :g AND status = 'active' AND source <> 'import' AND created_at >= :s",
                g=g, s=local_midnight_utc(td - timedelta(days=29), tz_))
     r = _pct(new, active)
     out["acquisition"] = {"rate_pct": r, "new": new, "active": active,
@@ -152,13 +152,14 @@ def gym_numbers(db: Session, gym) -> dict:
                         "AND paid_at >= :s AND paid_at < :e", g=g, s=U(a), e=U(b + timedelta(days=1)))
 
     def renewals(a, b):  # a new plan for someone who had one before
-        return _one(db, """SELECT COUNT(*) FROM memberships m WHERE m.gym_id = :g AND m.state <> 'cancelled' AND m.source = 'manual'
+        return _one(db, """SELECT COUNT(DISTINCT m.member_id) FROM memberships m JOIN gym_members gm ON gm.id = m.member_id
+                           WHERE m.gym_id = :g AND gm.status = 'active' AND m.state <> 'cancelled' AND m.source <> 'import'
                            AND m.created_at >= :s AND m.created_at < :e
-                           AND EXISTS (SELECT 1 FROM memberships o WHERE o.member_id = m.member_id AND o.id <> m.id AND o.start_date < m.start_date)""",
+                           AND EXISTS (SELECT 1 FROM memberships o WHERE o.member_id = m.member_id AND o.id <> m.id AND o.state <> 'cancelled' AND o.created_at < m.created_at)""",
                     g=g, s=U(a), e=U(b + timedelta(days=1)))
 
     def joins(a, b):
-        return _one(db, "SELECT COUNT(*) FROM gym_members WHERE gym_id = :g AND source <> 'import' AND created_at >= :s AND created_at < :e",
+        return _one(db, "SELECT COUNT(*) FROM gym_members WHERE gym_id = :g AND status = 'active' AND source <> 'import' AND created_at >= :s AND created_at < :e",
                     g=g, s=U(a), e=U(b + timedelta(days=1)))
 
     def visits(a, b):
@@ -176,7 +177,8 @@ def gym_numbers(db: Session, gym) -> dict:
                                SELECT m.member_id, GREATEST(0, m.price_paise
                                  - COALESCE((SELECT SUM(p.amount_paise) FROM payments p WHERE p.membership_id = m.id AND p.status = 'recorded'), 0)
                                  - COALESCE((SELECT SUM(c.amount_paise) FROM credit_applications c WHERE c.membership_id = m.id AND c.reversed_at IS NULL), 0)) d
-                               FROM memberships m WHERE m.gym_id = :g AND m.state <> 'cancelled' AND m.end_date >= :a) x WHERE d > 0"""),
+                               FROM memberships m JOIN gym_members gm ON gm.id = m.member_id
+                               WHERE m.gym_id = :g AND gm.status = 'active' AND m.state <> 'cancelled' AND m.end_date >= :a) x WHERE d > 0"""),
                      {"g": g, "a": td - timedelta(days=60)}).one()
     rev_now, rev_prev, rev_full = money(m0, td), money(pm0, pm_same_end), money(pm0, pm_end)
     return {

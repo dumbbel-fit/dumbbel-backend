@@ -119,13 +119,15 @@ def month_member_ids(db: Session, gym, today, which: str) -> set[str]:
     """Same rules as the home screen's “New this month” / “Renewals” numbers."""
     start = local_midnight_utc(today.replace(day=1), gym.timezone)
     if which == "new_month":
-        return set(db.scalars(select(GymMember.id).where(GymMember.gym_id == gym.id, GymMember.created_at >= start,
-                                                         GymMember.source != "import")))
+        return set(db.scalars(select(GymMember.id).where(GymMember.gym_id == gym.id, GymMember.status == "active",
+                                                         GymMember.created_at >= start, GymMember.source != "import")))
     from app.routers.staff import first_plan_at
-    month_ms = db.execute(select(Membership.member_id, Membership.created_at).where(
-        Membership.gym_id == gym.id, Membership.created_at >= start, Membership.source == "manual",
-        Membership.state != "cancelled")).all()
-    first = first_plan_at(db, [mid for mid, _ in month_ms])
+    month_ms = db.execute(select(Membership.member_id, Membership.created_at)
+                          .join(GymMember, GymMember.id == Membership.member_id)
+                          .where(Membership.gym_id == gym.id, GymMember.status == "active",
+                                 Membership.created_at >= start, Membership.source != "import",
+                                 Membership.state != "cancelled")).all()
+    first = first_plan_at(db, list({mid for mid, _ in month_ms}))
     return {mid for mid, created in month_ms if first.get(mid) is not None and first[mid] < created}
 
 
