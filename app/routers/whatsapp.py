@@ -360,15 +360,13 @@ def patch_settings(body: SettingsIn, ctx: GymCtx = Depends(perm_ctx(MANAGE)), db
 
 @router.post("/gyms/{gymId}/whatsapp/owner-summary/test", summary="Queue a test daily summary to the gym owner now (settings.manage)")
 def test_owner_summary(ctx: GymCtx = Depends(perm_ctx(MANAGE)), db: Session = Depends(get_db)):
-    from app.services.owner_wa_summary import build_daily_summary, same_phone
+    from app.services.owner_wa_summary import build_daily_summary
     cfg = _cfg_or_409(db, ctx.gym.id)
     if cfg.provider != "web":
         raise ApiError(409, "WHATSAPP_WEB_REQUIRED", "Owner WhatsApp summaries require a linked WhatsApp number.")
     owner = db.get(User, ctx.gym.owner_user_id) if ctx.gym.owner_user_id else None
     if not owner or not owner.phone:
         raise ApiError(409, "NO_OWNER_PHONE", "Gym owner mobile number is missing.")
-    if same_phone(owner.phone, cfg.display_phone):
-        raise ApiError(409, "SAME_NUMBER", "Skipped — the gym owner’s mobile number is the same as the linked WhatsApp number.")
     to_phone = wa.wa_number(owner.phone)
     body = build_daily_summary(db, ctx.gym)
     db.add(WaMessage(

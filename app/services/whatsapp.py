@@ -1160,8 +1160,6 @@ def _process_queue(limit: int) -> int:
                     _fail(m, "not_connected", "WhatsApp was disconnected before this could be sent.")
                 elif is_owner_digest and (cfg.provider != "web" or not m.body):
                     _fail(m, "unsupported", "Owner summary requires a linked WhatsApp number.", status="cancelled")
-                elif is_owner_digest and __import__("app.services.owner_wa_summary", fromlist=["same_phone"]).same_phone(m.phone, cfg.display_phone):
-                    _fail(m, "same_number", "Skipped because owner phone matches the connected WhatsApp number.", status="cancelled")
                 elif member is not None and member.wa_opted_out_at is not None:
                     _fail(m, "opted_out", "The member opted out before this was sent.", status="cancelled")
                 elif member is not None and member.status != "active" and m.trigger == "auto":

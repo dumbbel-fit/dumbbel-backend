@@ -270,10 +270,6 @@ def _enqueue_for_gym(db: Session, gym: Gym, cfg: GymWhatsApp, event: str, dedupe
     owner = db.get(User, gym.owner_user_id) if gym.owner_user_id else None
     if not owner or not owner.phone:
         return False
-    # CRITICAL: never send to the gym's own connected WhatsApp number
-    if same_phone(owner.phone, cfg.display_phone):
-        log.info("owner wa summary skipped for gym=%s (%s): owner phone matches connected WA number", gym.id, event)
-        return False
     to_phone = wa_number(owner.phone)
     if not to_phone:
         return False
@@ -299,7 +295,7 @@ def _enqueue_for_gym(db: Session, gym: Gym, cfg: GymWhatsApp, event: str, dedupe
 
 
 def run_owner_daily_summaries() -> int:
-    """Queue 6:00 PM IST daily WhatsApp summaries for eligible connected gyms."""
+    """Queue 6:05 PM IST daily WhatsApp summaries for eligible connected gyms."""
     from app.services.whatsapp import is_connected
     queued = 0
     with session_scope() as db:
@@ -316,9 +312,8 @@ def run_owner_daily_summaries() -> int:
                     continue
                 today = today_in(gym.timezone)
                 dedupe = f"owner_daily:{today.isoformat()}"
-                # Skip building expensive queries if already queued or same phone
                 owner = db.get(User, gym.owner_user_id) if gym.owner_user_id else None
-                if not owner or same_phone(owner.phone, cfg.display_phone):
+                if not owner or not owner.phone:
                     continue
                 if db.scalar(select(WaMessage.id).where(WaMessage.gym_id == gid, WaMessage.dedupe_key == dedupe).limit(1)):
                     continue
@@ -352,7 +347,7 @@ def run_owner_monthly_summaries() -> int:
                 yr, mo = _prev_month(today)
                 dedupe = f"owner_monthly:{yr}-{mo:02d}"
                 owner = db.get(User, gym.owner_user_id) if gym.owner_user_id else None
-                if not owner or same_phone(owner.phone, cfg.display_phone):
+                if not owner or not owner.phone:
                     continue
                 if db.scalar(select(WaMessage.id).where(WaMessage.gym_id == gid, WaMessage.dedupe_key == dedupe).limit(1)):
                     continue
