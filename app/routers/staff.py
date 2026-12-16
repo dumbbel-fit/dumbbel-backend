@@ -313,7 +313,7 @@ def build_insights(db: Session, ctx: GymCtx) -> dict:
 
 
 def inside_window_min(gym: Gym) -> int:
-    """Same window as Live crowd and PingMe: the gym's average session length (75 min unless set)."""
+    """Same window as Live crowd: the gym's average session length (75 min unless set)."""
     from app.services.core import gym_settings
     try:
         return int(gym_settings(gym).get("avg_session_min") or 75)

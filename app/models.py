@@ -72,7 +72,6 @@ class User(Base):
     first_login_at = mapped_column(TS, nullable=True)
     last_login_at = mapped_column(TS, nullable=True)
     is_platform_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
-    pingme_opted_in_at = mapped_column(TS, nullable=True)  # agreed to share name, photo and gym presence with PingMe
     deletion_requested_at = mapped_column(TS, nullable=True)
     deleted_at = mapped_column(TS, nullable=True)
     created_at = created()
