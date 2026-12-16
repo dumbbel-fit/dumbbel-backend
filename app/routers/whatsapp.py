@@ -44,7 +44,10 @@ MANAGE, VIEW, SEND = "settings.manage", "members.view", "members.edit"
 
 # ---------------------------------------------------------------- serializers
 def ser_config(db: Session, gym: Gym, cfg: GymWhatsApp | None) -> dict:
+    from app.services.owner_wa_summary import same_phone
     s = wa.wa_settings(cfg)
+    owner = db.get(User, gym.owner_user_id) if gym.owner_user_id else None
+    owner_phone = owner.phone if owner else None
     return {"status": cfg.status if cfg else "disconnected", "connected": wa.is_connected(cfg),
             "provider": cfg.provider if cfg else None,
             "web": {"available": wa.web_available(), "daily_limit": settings.wa_web_daily_limit,
@@ -58,6 +61,12 @@ def ser_config(db: Session, gym: Gym, cfg: GymWhatsApp | None) -> dict:
             "link_lost_at": iso(cfg.link_lost_at) if cfg else None,
             "connected_via": cfg.connected_via if cfg else None,
             "consent_confirmed": bool(cfg and cfg.consent_confirmed_at), "settings": s,
+            "owner_summary": {
+                "daily": s.get("owner_daily_summary", True) is not False,
+                "monthly": s.get("owner_monthly_summary", True) is not False,
+                "owner_phone": owner_phone,
+                "same_as_wa": same_phone(owner_phone, cfg.display_phone if cfg else None),
+            },
             "platform": {"embedded_signup": bool(settings.meta_app_id and settings.meta_es_config_id and settings.meta_app_secret),
                          "app_id": settings.meta_app_id, "config_id": settings.meta_es_config_id,
                          "graph_version": settings.meta_graph_version,
@@ -82,9 +91,13 @@ def ser_tpl(t: WaTemplate) -> dict:
             "preview": wa.render(t.body, wa.VARS, f"{settings.renew_url_base}/…" if t.button_text else None)}
 
 
+OWNER_LABELS = {"owner_daily_summary": "Owner daily summary", "owner_monthly_summary": "Owner monthly summary"}
+
+
 def ser_msg(m: WaMessage, name: str | None = None, plan: str | None = None) -> dict:
-    return {"id": m.id, "member": {"id": m.member_id, "name": name}, "phone": "+" + m.phone, "event": m.event,
-            "event_label": wa.EVENTS.get(m.event, {}).get("label", m.event), "category": m.category, "body": m.body,
+    return {"id": m.id, "member": {"id": m.member_id, "name": name or ("Gym owner" if m.event in OWNER_LABELS else None)},
+            "phone": "+" + m.phone, "event": m.event,
+            "event_label": wa.EVENTS.get(m.event, {}).get("label") or OWNER_LABELS.get(m.event, m.event), "category": m.category, "body": m.body,
             "status": m.status, "error": m.error, "error_code": m.error_code, "attempts": m.attempts,
             "trigger": m.trigger, "membership_id": m.membership_id, "plan_name": plan, "batch_id": m.batch_id,
             "created_at": iso(m.created_at), "sent_at": iso(m.sent_at), "delivered_at": iso(m.delivered_at),
@@ -290,6 +303,8 @@ class SettingsIn(BaseModel):
     due_every_days: int | None = Field(None, ge=3, le=30)
     automations: dict[str, bool] | None = None
     consent_confirmed: bool | None = None
+    owner_daily_summary: bool | None = None
+    owner_monthly_summary: bool | None = None
 
 
 @router.get("/gyms/{gymId}/whatsapp/away-schedule",
@@ -324,7 +339,7 @@ def patch_settings(body: SettingsIn, ctx: GymCtx = Depends(perm_ctx(MANAGE)), db
         if any(x < 1 or x > 30 for x in d):
             raise validation({"expired_days_after": "Use days between 1 and 30."})
         s["expired_days_after"] = d
-    for k in ("send_hour", "due_every_days"):
+    for k in ("send_hour", "due_every_days", "owner_daily_summary", "owner_monthly_summary"):
         if data.get(k) is not None:
             s[k] = data[k]
     if data.get("automations"):
@@ -341,6 +356,29 @@ def patch_settings(body: SettingsIn, ctx: GymCtx = Depends(perm_ctx(MANAGE)), db
     audit(db, ctx.gym.id, ctx.user.id, "whatsapp.settings", "gym", ctx.gym.id, "Updated WhatsApp automation settings")
     db.commit()
     return get_whatsapp(ctx, db)
+
+
+@router.post("/gyms/{gymId}/whatsapp/owner-summary/test", summary="Queue a test daily summary to the gym owner now (settings.manage)")
+def test_owner_summary(ctx: GymCtx = Depends(perm_ctx(MANAGE)), db: Session = Depends(get_db)):
+    from app.services.owner_wa_summary import build_daily_summary, same_phone
+    cfg = _cfg_or_409(db, ctx.gym.id)
+    if cfg.provider != "web":
+        raise ApiError(409, "WHATSAPP_WEB_REQUIRED", "Owner WhatsApp summaries require a linked WhatsApp number.")
+    owner = db.get(User, ctx.gym.owner_user_id) if ctx.gym.owner_user_id else None
+    if not owner or not owner.phone:
+        raise ApiError(409, "NO_OWNER_PHONE", "Gym owner mobile number is missing.")
+    if same_phone(owner.phone, cfg.display_phone):
+        raise ApiError(409, "SAME_NUMBER", "Skipped — the gym owner’s mobile number is the same as the linked WhatsApp number.")
+    to_phone = wa.wa_number(owner.phone)
+    body = build_daily_summary(db, ctx.gym)
+    db.add(WaMessage(
+        gym_id=ctx.gym.id, member_id=None, membership_id=None, phone=to_phone,
+        event="owner_daily_summary", category="UTILITY", template_key="owner_daily_summary",
+        vars={}, body=body, status="queued", next_attempt_at=utcnow(),
+        dedupe_key=f"owner_daily_test:{int(utcnow().timestamp())}", trigger="manual", created_by=ctx.user.id,
+    ))
+    db.commit()
+    return {"queued": True, "to": owner.phone}
 
 
 # ---------------------------------------------------------------- link a normal WhatsApp with a QR (Evolution API)
