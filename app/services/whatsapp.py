@@ -992,11 +992,43 @@ def _send_web(db: Session, m: WaMessage, cfg: GymWhatsApp, tpl: WaTemplate):
     m.wamid, m.status, m.sent_at, m.error, m.error_code = wamid, "sent", utcnow(), None, None
 
 
+_BRAND_WA_B64: str | None = None
+
+
+def _brand_wa_b64() -> str | None:
+    """Lazy-load the bundled DUMBBEL.fit brand banner PNG as base64 (for WhatsApp owner summaries)."""
+    global _BRAND_WA_B64
+    if _BRAND_WA_B64 is not None:
+        return _BRAND_WA_B64 or None
+    try:
+        import base64
+        from pathlib import Path
+        p = Path(__file__).resolve().parent.parent / "data" / "dumbbel_brand_wa.png"
+        _BRAND_WA_B64 = base64.b64encode(p.read_bytes()).decode("ascii") if p.is_file() else ""
+    except Exception:
+        _BRAND_WA_B64 = ""
+    return _BRAND_WA_B64 or None
+
+
 def _send_web_raw(m: WaMessage, cfg: GymWhatsApp):
-    """Send a pre-rendered plain-text message (used for owner daily/monthly summaries; no template needed)."""
-    d = evo("POST", f"/message/sendText/{cfg.instance_name}",
-            json={"number": m.phone, "text": m.body or "", "linkPreview": False, "delay": random.randint(1200, 3500)}, timeout=45)
+    """Send a pre-rendered owner summary with the DUMBBEL.fit brand image (falls back to plain text if media fails)."""
+    text = m.body or ""
+    delay = random.randint(1200, 3500)
+    b64 = _brand_wa_b64()
+    d = None
+    if b64:
+        try:
+            d = evo("POST", f"/message/sendMedia/{cfg.instance_name}",
+                    json={"number": m.phone, "mediatype": "image", "mimetype": "image/png",
+                          "caption": text, "media": b64, "fileName": "dumbbel-fit.png", "delay": delay}, timeout=45)
+        except Exception as e:
+            log.warning("owner summary sendMedia failed for gym=%s, falling back to text: %s", m.gym_id, e)
+            d = None
     wamid = ((d.get("key") or {}).get("id")) if isinstance(d, dict) else None
+    if not wamid:
+        d = evo("POST", f"/message/sendText/{cfg.instance_name}",
+                json={"number": m.phone, "text": text, "linkPreview": False, "delay": delay}, timeout=45)
+        wamid = ((d.get("key") or {}).get("id")) if isinstance(d, dict) else None
     if not wamid:
         raise MetaError("WhatsApp didn’t confirm the message.", transient=True)
     m.wamid, m.status, m.sent_at, m.error, m.error_code = wamid, "sent", utcnow(), None, None
