@@ -159,8 +159,21 @@ def auto_end_shifts():
         log.info("auto-ended %d staff shift(s) after 8 h", n)
 
 
+def owner_wa_daily_summary():
+    """18:00 IST daily: WhatsApp summary to gym owners whose number differs from the gym's linked WhatsApp."""
+    from app.services.owner_wa_summary import run_owner_daily_summaries
+    run_owner_daily_summaries()
+
+
+def owner_wa_monthly_summary():
+    """1st of month, 09:00 IST: full previous-month WhatsApp summary to gym owners."""
+    from app.services.owner_wa_summary import run_owner_monthly_summaries
+    run_owner_monthly_summaries()
+
+
 JOBS = {"nightly_stats": nightly_stats, "auto_end_shifts": auto_end_shifts, "membership_notifications": membership_notifications,
-        "owner_digest": owner_digest, "cleanup": cleanup, "account_deletion": account_deletion,
+        "owner_digest": owner_digest, "owner_wa_daily_summary": owner_wa_daily_summary,
+        "owner_wa_monthly_summary": owner_wa_monthly_summary, "cleanup": cleanup, "account_deletion": account_deletion,
         "sync_membership_states": sync_membership_states}
 
 
@@ -178,6 +191,9 @@ def start_scheduler():
     # WhatsApp: outbox worker every 20 s; reminders checked hourly (each gym sends at its own hour; dedupe makes repeats safe)
     s.add_job(wa.process_queue, "interval", seconds=5, id="whatsapp.queue", max_instances=1, coalesce=True)
     s.add_job(wa.run_expiry_automation, "cron", minute=5, id="whatsapp.reminders", max_instances=1, coalesce=True)
+    # Owner daily (6:00 PM IST) and monthly (1st of month, 9:00 AM IST) WhatsApp summaries (skips if owner == gym WA number)
+    s.add_job(owner_wa_daily_summary, "cron", hour=18, minute=0, id="whatsapp.owner_daily", max_instances=1, coalesce=True)
+    s.add_job(owner_wa_monthly_summary, "cron", day=1, hour=9, minute=0, id="whatsapp.owner_monthly", max_instances=1, coalesce=True)
     # linked numbers: reconnect dropped links, mark them back online, and only flag ones that are really unlinked
     s.add_job(wa.watch_links, "interval", minutes=2, id="whatsapp.links", max_instances=1, coalesce=True)
     s.start()

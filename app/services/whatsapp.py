@@ -992,6 +992,16 @@ def _send_web(db: Session, m: WaMessage, cfg: GymWhatsApp, tpl: WaTemplate):
     m.wamid, m.status, m.sent_at, m.error, m.error_code = wamid, "sent", utcnow(), None, None
 
 
+def _send_web_raw(m: WaMessage, cfg: GymWhatsApp):
+    """Send a pre-rendered plain-text message (used for owner daily/monthly summaries; no template needed)."""
+    d = evo("POST", f"/message/sendText/{cfg.instance_name}",
+            json={"number": m.phone, "text": m.body or "", "linkPreview": False, "delay": random.randint(1200, 3500)}, timeout=45)
+    wamid = ((d.get("key") or {}).get("id")) if isinstance(d, dict) else None
+    if not wamid:
+        raise MetaError("WhatsApp didn’t confirm the message.", transient=True)
+    m.wamid, m.status, m.sent_at, m.error, m.error_code = wamid, "sent", utcnow(), None, None
+
+
 def _send_one(db: Session, m: WaMessage, cfg: GymWhatsApp, tpl: WaTemplate, token: str):
     names = template_vars(tpl.body)
     v = m.vars or {}
@@ -1113,19 +1123,26 @@ def _process_queue(limit: int) -> int:
                 member = db.get(GymMember, m.member_id) if m.member_id else None
                 tpl = db.scalar(select(WaTemplate).where(WaTemplate.gym_id == m.gym_id, WaTemplate.key == m.template_key))
                 m.attempts += 1
+                is_owner_digest = m.event in ("owner_daily_summary", "owner_monthly_summary")
                 if not is_connected(cfg) or (cfg.provider != "web" and not token):
                     _fail(m, "not_connected", "WhatsApp was disconnected before this could be sent.")
+                elif is_owner_digest and (cfg.provider != "web" or not m.body):
+                    _fail(m, "unsupported", "Owner summary requires a linked WhatsApp number.", status="cancelled")
+                elif is_owner_digest and __import__("app.services.owner_wa_summary", fromlist=["same_phone"]).same_phone(m.phone, cfg.display_phone):
+                    _fail(m, "same_number", "Skipped because owner phone matches the connected WhatsApp number.", status="cancelled")
                 elif member is not None and member.wa_opted_out_at is not None:
                     _fail(m, "opted_out", "The member opted out before this was sent.", status="cancelled")
                 elif member is not None and member.status != "active" and m.trigger == "auto":
                     _fail(m, "archived", "The member was archived before this was sent.", status="cancelled")
-                elif not template_ready(cfg, tpl):
+                elif not is_owner_digest and not template_ready(cfg, tpl):
                     _fail(m, "template", "The template is no longer approved.")
                 elif cfg.provider == "web" and (hold := _web_hold(db, cfg, db.get(Gym, m.gym_id), m.trigger, m.event)):
                     m.status, m.next_attempt_at, m.attempts = "queued", hold, max(0, m.attempts - 1)
                 else:
                     try:
-                        if cfg.provider == "web":
+                        if is_owner_digest:
+                            _send_web_raw(m, cfg)
+                        elif cfg.provider == "web":
                             _send_web(db, m, cfg, tpl)
                         else:
                             _send_one(db, m, cfg, tpl, token)
