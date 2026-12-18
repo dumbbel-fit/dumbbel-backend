@@ -1,14 +1,15 @@
-"""PingMe inside DUMBBEL — check-in-gated 1-to-1 gym messaging.
+"""PingMe inside DUMBBEL — private 1-to-1 gym messaging with Friend Request → Accept.
 
 Core rules:
-  * Automatic on check-in: any active member who checks in at a gym is automatically eligible for PingMe
-    at that gym for the gym's session window (`avg_session_min`, default 75 min), unless they set
-    `pingme_visible = False` (hide/opt out).
-  * Strict check-in gate:
-      - Only a currently checked-in, visible member can view the gym's live floor or open/send DMs.
-      - Both sender and recipient must be currently checked in at the SAME gym and visible to exchange messages.
-      - Once either session expires, sending locks immediately; past threads remain read-only until next check-in.
-  * Privacy: phone numbers, emails, dues, and membership financials are NEVER returned by PingMe.
+  * Gym-scoped discovery: any active member of a gym (with `pingme_visible = True`) can discover
+    other active, visible members of their SAME gym — both people currently checked in and all
+    other members of that gym.
+  * Friend request → Accept before chatting:
+      - To start a 1-to-1 chat, a member sends a friend request; once accepted, both can message
+        each other 1-to-1 anytime inside PingMe.
+      - Unfriending or blocking locks the thread (read-only).
+  * Strict privacy: phone numbers, emails, dues, and membership financials are NEVER returned or
+    searchable anywhere in PingMe. Members depend solely on PingMe to connect and chat.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from app.models import (
     Gym,
     GymMember,
     PingMeBlock,
+    PingMeFriend,
     PingMeMessage,
     PingMeThread,
     User,
@@ -100,7 +102,7 @@ class PingMeHub:
 hub = PingMeHub()
 
 
-# ---------------- Presence & Session helpers ----------------
+# ---------------- Presence & Gym Membership helpers ----------------
 @dataclass
 class ActiveSession:
     gym: Gym
@@ -202,15 +204,50 @@ def active_session_for_user(
     return best
 
 
-def present_members_in_gym(
-    db: Session,
-    gym: Gym,
-    *,
-    exclude_user_id: str | None = None,
-    blocked_ids: set[str] | None = None,
-    now: datetime | None = None,
-) -> list[tuple[GymMember, User, datetime, datetime]]:
-    """All currently checked-in, visible, non-blocked members at `gym`, ordered by latest check-in first."""
+def resolve_user_gym_member(
+    db: Session, user: User, gym_id: str | None = None, now: datetime | None = None
+) -> tuple[Gym, GymMember] | None:
+    """Resolve which gym + GymMember the user is operating in for PingMe.
+    Prefers explicit `gym_id`, then currently checked-in gym, then most recent active membership."""
+    now = now or utcnow()
+    if gym_id:
+        m = db.scalar(
+            select(GymMember).where(
+                GymMember.user_id == user.id,
+                GymMember.gym_id == gym_id,
+                GymMember.status == "active",
+                GymMember.claim_disputed_at.is_(None),
+            ).limit(1)
+        )
+        g = db.get(Gym, gym_id) if m else None
+        return (g, m) if (g and m) else None
+    sess = active_session_for_user(db, user, now=now)
+    if sess:
+        return sess.gym, sess.member
+    members = list(
+        db.scalars(
+            select(GymMember)
+            .where(
+                GymMember.user_id == user.id,
+                GymMember.status == "active",
+                GymMember.claim_disputed_at.is_(None),
+            )
+            .order_by(GymMember.created_at.desc())
+        ).all()
+    )
+    if not members:
+        return None
+    gyms = {g.id: g for g in db.scalars(select(Gym).where(Gym.id.in_([m.gym_id for m in members])))}
+    for m in members:
+        g = gyms.get(m.gym_id)
+        if g and g.status == "active":
+            return g, m
+    g = gyms.get(members[0].gym_id)
+    return (g, members[0]) if g else None
+
+
+def active_checkin_map(db: Session, gym: Gym, now: datetime | None = None) -> dict[str, tuple[datetime, datetime]]:
+    """Map of member_id -> (checked_in_at, until) for everyone currently checked in at `gym`."""
     now = now or utcnow()
     mins = session_minutes(gym)
     cutoff = now - timedelta(minutes=mins)
@@ -224,15 +261,30 @@ def present_members_in_gym(
         )
         .group_by(Checkin.member_id)
     ).all()
-    if not rows:
-        return []
-    last_by_mid = {mid: at for mid, at in rows if at and (at + timedelta(minutes=mins)) > now}
-    if not last_by_mid:
+    out: dict[str, tuple[datetime, datetime]] = {}
+    for mid, at in rows:
+        if at and (at + timedelta(minutes=mins)) > now:
+            out[mid] = (at, at + timedelta(minutes=mins))
+    return out
+
+
+def present_members_in_gym(
+    db: Session,
+    gym: Gym,
+    *,
+    exclude_user_id: str | None = None,
+    blocked_ids: set[str] | None = None,
+    now: datetime | None = None,
+) -> list[tuple[GymMember, User, datetime, datetime]]:
+    """Currently checked-in, visible, non-blocked members at `gym`, ordered by latest check-in first."""
+    now = now or utcnow()
+    cmap = active_checkin_map(db, gym, now=now)
+    if not cmap:
         return []
     members = list(
         db.scalars(
             select(GymMember).where(
-                GymMember.id.in_(list(last_by_mid.keys())),
+                GymMember.id.in_(list(cmap.keys())),
                 GymMember.gym_id == gym.id,
                 GymMember.status == "active",
                 GymMember.claim_disputed_at.is_(None),
@@ -261,9 +313,60 @@ def present_members_in_gym(
         u = users.get(m.user_id)
         if not u:
             continue
-        at = last_by_mid[m.id]
-        out.append((m, u, at, at + timedelta(minutes=mins)))
+        at, until = cmap[m.id]
+        out.append((m, u, at, until))
     out.sort(key=lambda item: item[2], reverse=True)
+    return out
+
+
+def gym_directory_members(
+    db: Session,
+    gym: Gym,
+    *,
+    exclude_user_id: str | None = None,
+    blocked_ids: set[str] | None = None,
+    q: str | None = None,
+    now: datetime | None = None,
+    limit: int = 200,
+) -> list[tuple[GymMember, User, datetime | None, datetime | None]]:
+    """All active, visible, non-blocked members of `gym` (checked-in members sorted first, then A–Z).
+    Search `q` matches ONLY display_name — never phone numbers."""
+    now = now or utcnow()
+    cmap = active_checkin_map(db, gym, now=now)
+    stmt = select(GymMember).where(
+        GymMember.gym_id == gym.id,
+        GymMember.status == "active",
+        GymMember.claim_disputed_at.is_(None),
+    )
+    if exclude_user_id:
+        stmt = stmt.where(GymMember.user_id != exclude_user_id)
+    if q and q.strip():
+        needle = f"%{q.strip().lower()}%"
+        stmt = stmt.where(func.lower(GymMember.display_name).like(needle))
+    members = list(db.scalars(stmt.order_by(GymMember.display_name.asc()).limit(limit)).all())
+    if not members:
+        return []
+    users = {
+        u.id: u
+        for u in db.scalars(
+            select(User).where(
+                User.id.in_([m.user_id for m in members]),
+                User.deleted_at.is_(None),
+                User.pingme_visible.is_(True),
+            )
+        )
+    }
+    blocked = blocked_ids or set()
+    out: list[tuple[GymMember, User, datetime | None, datetime | None]] = []
+    for m in members:
+        if m.user_id in blocked:
+            continue
+        u = users.get(m.user_id)
+        if not u:
+            continue
+        at, until = cmap.get(m.id, (None, None))
+        out.append((m, u, at, until))
+    out.sort(key=lambda item: (item[2] is None, -(item[2].timestamp()) if item[2] else 0, (item[0].display_name or "").lower()))
     return out
 
 
@@ -292,9 +395,33 @@ def checkin_pingme_summary(
     }
 
 
-# ---------------- Threads & Messaging ----------------
+# ---------------- Friendships & Threads ----------------
 def canonical_pair(member_1_id: str, member_2_id: str) -> tuple[str, str]:
     return (member_1_id, member_2_id) if member_1_id < member_2_id else (member_2_id, member_1_id)
+
+
+def get_friendship(db: Session, gym_id: str, member_1_id: str, member_2_id: str) -> PingMeFriend | None:
+    a, b = canonical_pair(member_1_id, member_2_id)
+    return db.scalar(
+        select(PingMeFriend).where(
+            PingMeFriend.gym_id == gym_id,
+            PingMeFriend.member_a_id == a,
+            PingMeFriend.member_b_id == b,
+        )
+    )
+
+
+def are_friends(db: Session, gym_id: str, member_1_id: str, member_2_id: str) -> bool:
+    fr = get_friendship(db, gym_id, member_1_id, member_2_id)
+    return bool(fr and fr.status == "accepted")
+
+
+def friend_status_for(fr: PingMeFriend | None, my_member_id: str) -> str:
+    if not fr or fr.status == "declined":
+        return "none"
+    if fr.status == "accepted":
+        return "friends"
+    return "outgoing_pending" if fr.requester_member_id == my_member_id else "incoming_pending"
 
 
 def get_or_create_thread(db: Session, gym_id: str, member_1_id: str, member_2_id: str) -> PingMeThread:
@@ -330,8 +457,7 @@ def evaluate_thread_access(
     me_user: User,
     peer_user: User | None,
     peer_member: GymMember | None,
-    me_session: ActiveSession | None,
-    peer_session: ActiveSession | None,
+    is_friend: bool,
     blocked: bool,
 ) -> tuple[bool, str | None]:
     """Single source of truth for whether `me_user` can send a message in this thread right now."""
@@ -341,18 +467,16 @@ def evaluate_thread_access(
         return False, "gym_disabled"
     if not me_user.pingme_visible:
         return False, "hidden"
-    if me_session is None:
-        return False, "checkin_required"
     if (
         not peer_user
         or peer_user.deleted_at is not None
-        or not peer_user.pingme_visible
         or not peer_member
         or peer_member.status != "active"
         or peer_member.claim_disputed_at is not None
-        or peer_session is None
     ):
-        return False, "peer_left"
+        return False, "peer_unavailable"
+    if not is_friend:
+        return False, "not_friends"
     return True, None
 
 
@@ -362,18 +486,14 @@ def lock_error_for_reason(reason: str, gym_name: str) -> ApiError:
     if reason == "gym_disabled":
         return ApiError(403, "PINGME_DISABLED", f"PingMe messaging is turned off at {gym_name}.")
     if reason == "hidden":
-        return ApiError(403, "PINGME_HIDDEN", "Turn on PingMe visibility to chat with people at the gym.")
-    if reason == "checkin_required":
+        return ApiError(403, "PINGME_HIDDEN", "Turn on PingMe visibility to chat with gym members.")
+    if reason == "not_friends":
         return ApiError(
             403,
-            "PINGME_SESSION_EXPIRED",
-            f"Your check-in session at {gym_name} has ended. Check in again to continue chatting.",
+            "PINGME_NOT_FRIENDS",
+            "Send a friend request and wait for them to accept before messaging.",
         )
-    return ApiError(
-        403,
-        "PINGME_PEER_LEFT",
-        "This member isn’t checked in at the gym right now. You can chat again when you’re both checked in.",
-    )
+    return ApiError(403, "PINGME_PEER_UNAVAILABLE", "This member isn’t available on PingMe right now.")
 
 
 def thread_unread_count(db: Session, thread: PingMeThread, my_member_id: str) -> int:
@@ -411,8 +531,8 @@ def ser_thread(
     me_member: GymMember,
     peer_member: GymMember | None,
     peer_user: User | None,
-    me_session: ActiveSession | None,
     peer_session: ActiveSession | None,
+    is_friend: bool,
     blocked: bool,
     unread: int,
 ) -> dict[str, Any]:
@@ -421,8 +541,7 @@ def ser_thread(
         me_user=me_user,
         peer_user=peer_user,
         peer_member=peer_member,
-        me_session=me_session,
-        peer_session=peer_session,
+        is_friend=is_friend,
         blocked=blocked,
     )
     peer_visible_inside = bool(
@@ -443,11 +562,11 @@ def ser_thread(
             "gender": peer_user.gender if (peer_user and not blocked) else None,
             "is_inside": peer_visible_inside,
             "until": iso(peer_session.until) if peer_visible_inside and peer_session else None,
-            "is_online": bool(peer_visible_inside and peer_user and hub.is_online(peer_user.id)),
+            "is_online": bool(not blocked and peer_user and hub.is_online(peer_user.id)),
         },
+        "is_friend": is_friend,
         "can_send": can_send,
         "lock_reason": lock_reason,
-        "my_session_until": iso(me_session.until) if me_session else None,
         "last_message_at": iso(thread.last_message_at),
         "last_message_preview": thread.last_message_preview,
         "last_sender_member_id": thread.last_sender_member_id,

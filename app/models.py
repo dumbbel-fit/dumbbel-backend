@@ -957,3 +957,28 @@ class PingMeReport(Base):
         nullable=False,
     )
     created_at = created()
+
+
+class PingMeFriend(Base):
+    """Friend request & friendship between two members of the same gym.
+    Canonical ordering: member_a_id < member_b_id so each pair has one row per gym."""
+    __tablename__ = "pingme_friends"
+    id: Mapped[str] = pk()
+    gym_id: Mapped[str] = fk("gyms.id", index=True)
+    member_a_id: Mapped[str] = fk("gym_members.id", index=True)
+    member_b_id: Mapped[str] = fk("gym_members.id", index=True)
+    requester_member_id: Mapped[str] = fk("gym_members.id", index=True)
+    status = mapped_column(
+        Enum("pending", "accepted", "declined", name="pingme_friend_status"),
+        default="pending",
+        server_default="pending",
+        nullable=False,
+        index=True,
+    )
+    responded_at = mapped_column(TS, nullable=True)
+    created_at = created()
+    updated_at = updated()
+    __table_args__ = (
+        UniqueConstraint("gym_id", "member_a_id", "member_b_id", name="uq_pingme_friend_pair"),
+        Index("ix_pingme_friends_gym_status", "gym_id", "status"),
+    )
