@@ -53,6 +53,7 @@ def delete_me(user: User = Depends(current_user), db: Session = Depends(get_db))
                        "You’re still staff at a gym. Ask the owner to remove you first.")
     now = utcnow()
     user.deletion_requested_at = now
+    user.pingme_visible = False
     db.execute(update(DbSession).where(DbSession.user_id == user.id, DbSession.revoked_at.is_(None))
                .values(revoked_at=now))
     db.commit()

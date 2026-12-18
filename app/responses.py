@@ -81,6 +81,8 @@ class UserOut(Out):
     deletion_requested_at: str | None = None
     is_new: bool | None = None
     is_platform_admin: bool | None = None
+    show_on_leaderboard: bool | None = None
+    pingme_visible: bool | None = None
 
 
 class StaffOfOut(Out):

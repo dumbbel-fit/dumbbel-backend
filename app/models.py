@@ -69,6 +69,7 @@ class User(Base):
     weekly_goal: Mapped[int] = mapped_column(SmallInteger, default=4, server_default="4", nullable=False)
     fitness_profile = mapped_column(JSON, nullable=True)  # age, height_cm, weight_kg, goal, diet, activity, allergies…
     show_on_leaderboard: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1", nullable=False)
+    pingme_visible: Mapped[bool] = mapped_column(Boolean, default=True, server_default="1", nullable=False)
     first_login_at = mapped_column(TS, nullable=True)
     last_login_at = mapped_column(TS, nullable=True)
     is_platform_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
@@ -882,3 +883,77 @@ class PlatformSetting(Base):
     value = mapped_column(JSON, nullable=True)
     updated_by: Mapped[str | None] = mapped_column(String(36))
     updated_at = updated()
+
+
+# ---------------- PingMe (in-app gym check-in 1-to-1 messaging) ----------------
+class PingMeThread(Base):
+    """1-to-1 DM thread between two members of the same gym.
+    Canonical ordering: member_a_id < member_b_id so each pair has at most one thread per gym."""
+    __tablename__ = "pingme_threads"
+    id: Mapped[str] = pk()
+    gym_id: Mapped[str] = fk("gyms.id", index=True)
+    member_a_id: Mapped[str] = fk("gym_members.id", index=True)
+    member_b_id: Mapped[str] = fk("gym_members.id", index=True)
+    last_message_at = mapped_column(TS, nullable=True, index=True)
+    last_message_preview: Mapped[str | None] = mapped_column(String(160))
+    last_sender_member_id: Mapped[str | None] = mapped_column(String(36))
+    member_a_read_at = mapped_column(TS, nullable=True)
+    member_b_read_at = mapped_column(TS, nullable=True)
+    created_at = created()
+    updated_at = updated()
+    __table_args__ = (
+        UniqueConstraint("gym_id", "member_a_id", "member_b_id", name="uq_pingme_thread_pair"),
+        Index("ix_pingme_threads_gym_last", "gym_id", "last_message_at"),
+    )
+
+
+class PingMeMessage(Base):
+    """A single 1-to-1 message sent inside a PingMeThread while both members were checked in."""
+    __tablename__ = "pingme_messages"
+    id: Mapped[str] = pk()
+    thread_id: Mapped[str] = fk("pingme_threads.id", index=True)
+    gym_id: Mapped[str] = fk("gyms.id", index=True)
+    sender_member_id: Mapped[str] = fk("gym_members.id", index=True)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    client_id: Mapped[str | None] = mapped_column(String(64))
+    deleted_at = mapped_column(TS, nullable=True)
+    created_at = created()
+    __table_args__ = (
+        Index("ix_pingme_msg_thread_created", "thread_id", "created_at"),
+    )
+
+
+class PingMeBlock(Base):
+    """User-level block in PingMe: hides each other on the floor and locks any existing DM thread."""
+    __tablename__ = "pingme_blocks"
+    id: Mapped[str] = pk()
+    blocker_user_id: Mapped[str] = fk("users.id", index=True)
+    blocked_user_id: Mapped[str] = fk("users.id", index=True)
+    gym_id: Mapped[str | None] = fk("gyms.id", nullable=True, index=True)
+    created_at = created()
+    __table_args__ = (
+        UniqueConstraint("blocker_user_id", "blocked_user_id", name="uq_pingme_block_pair"),
+    )
+
+
+class PingMeReport(Base):
+    """Safety report filed by a member against another member or message inside PingMe."""
+    __tablename__ = "pingme_reports"
+    id: Mapped[str] = pk()
+    gym_id: Mapped[str] = fk("gyms.id", index=True)
+    reporter_user_id: Mapped[str] = fk("users.id", index=True)
+    reported_user_id: Mapped[str] = fk("users.id", index=True)
+    thread_id: Mapped[str | None] = fk("pingme_threads.id", nullable=True)
+    message_id: Mapped[str | None] = fk("pingme_messages.id", nullable=True)
+    reason = mapped_column(
+        Enum("harassment", "spam", "inappropriate", "fake_profile", "other", name="pingme_report_reason"),
+        nullable=False,
+    )
+    note: Mapped[str | None] = mapped_column(String(500))
+    status = mapped_column(
+        Enum("open", "reviewed", "dismissed", name="pingme_report_status"),
+        default="open",
+        server_default="open",
+        nullable=False,
+    )
+    created_at = created()

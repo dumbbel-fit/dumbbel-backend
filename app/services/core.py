@@ -15,7 +15,9 @@ DEFAULT_SETTINGS = {"checkin_cooldown_min": 120, "max_freeze_days": 30, "receipt
                     # member scans the gym's QR: printed poster allowed? location required? radius in metres
                     "checkin_static_qr": True, "checkin_require_location": False, "checkin_radius_m": 150,
                     # member enters the UTR after paying by UPI → confirmed at once (owner can mark "not received" later)
-                    "upi_auto_confirm": True}
+                    "upi_auto_confirm": True,
+                    # in-app PingMe messaging between currently checked-in members
+                    "pingme_enabled": True}
 
 
 def gym_settings(gym: Gym) -> dict:
@@ -183,7 +185,8 @@ def ser_user(u: User) -> dict:
     return {"id": u.id, "name": u.name, "phone": u.phone, "email": u.email, "dob": dstr(u.dob), "gender": u.gender,
             "photo_url": storage.public_url(u.photo_url), "weekly_goal": u.weekly_goal,
             "first_login_at": iso(u.first_login_at), "deletion_requested_at": iso(u.deletion_requested_at),
-            "is_platform_admin": bool(u.is_platform_admin), "show_on_leaderboard": bool(u.show_on_leaderboard)}
+            "is_platform_admin": bool(u.is_platform_admin), "show_on_leaderboard": bool(u.show_on_leaderboard),
+            "pingme_visible": bool(u.pingme_visible)}
 
 
 def ser_gym(g: Gym, full: bool = True) -> dict:

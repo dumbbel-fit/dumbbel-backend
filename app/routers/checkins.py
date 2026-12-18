@@ -150,6 +150,12 @@ def process_checkin(db: Session, ctx, method: str, *, token: str | None = None,
     member.best_streak = max(member.best_streak or 0, best)
     extra["streak"] = cur
     out = finish("success")
+    try:  # PingMe: tell the check-in screen how many checked-in members are ready to chat
+        from app.services.pingme import checkin_pingme_summary
+        u_pm = db.get(User, member.user_id)
+        out["pingme"] = checkin_pingme_summary(db, u_pm, member, gym, now)
+    except Exception:  # never block a check-in on PingMe
+        pass
     try:  # engagement: XP / level / newly earned badges for the celebration screen
         from app.services.progress import sync_badges
         u = db.get(User, member.user_id)

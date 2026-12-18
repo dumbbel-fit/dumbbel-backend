@@ -56,6 +56,7 @@ class MePatch(StrictModel):
     photo_key: str | None = None
     weekly_goal: int | None = Field(None, ge=2, le=6)
     show_on_leaderboard: bool | None = None
+    pingme_visible: bool | None = None
 
 
 class DeviceTokenIn(BaseModel):
@@ -98,6 +99,7 @@ class GymSettingsIn(BaseModel):
     about: str | None = Field(None, max_length=1500, description="Listing description shown in Explore")
     visit_note: str | None = Field(None, max_length=300, description="Shown when booking, e.g. “Bring sports shoes and an ID”")
     amenities: list[str] | None = Field(None, max_length=30, description="Extra amenities shown in Explore")
+    pingme_enabled: bool | None = Field(None, description="Allow checked-in members to message each other via PingMe")
 
 
 class GymPatch(StrictModel):
