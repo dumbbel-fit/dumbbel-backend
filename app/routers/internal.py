@@ -192,6 +192,106 @@ def console_remove_staff(id: str, staffId: str, admin: User = Depends(platform_a
     return Response(status_code=204)
 
 
+# ---------------- check-in QR & add member from the console ----------------
+@router.get("/gyms/{id}/checkin-qr", summary="This gym's check-in QR (console)")
+def console_checkin_qr(id: str, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.routers.checkins import gym_qr_payload
+    g = db.get(Gym, id)
+    if not g:
+        raise ApiError(404, "NOT_FOUND", "That gym wasn’t found.")
+    return gym_qr_payload(db, g)
+
+
+@router.post("/gyms/{id}/checkin-qr/rotate", summary="Reset this gym's check-in QR (console)")
+def console_rotate_checkin_qr(id: str, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    import secrets as _secrets
+    from app.routers.checkins import gym_qr_payload
+    g = db.get(Gym, id)
+    if not g:
+        raise ApiError(404, "NOT_FOUND", "That gym wasn’t found.")
+    g.checkin_secret = _secrets.token_urlsafe(24)
+    audit(db, g.id, admin.id, "checkin.qr_rotate", "gym", g.id, "Replaced the printed check-in QR (by DUMBBEL support)")
+    db.commit()
+    return gym_qr_payload(db, g)
+
+
+@router.get("/gyms/{id}/plans", summary="Active plans for a gym (console)")
+def console_gym_plans(id: str, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from app.models import Plan
+    from app.services.core import ser_plan
+    if not db.get(Gym, id):
+        raise ApiError(404, "NOT_FOUND", "That gym wasn’t found.")
+    rows = db.scalars(
+        select(Plan).where(Plan.gym_id == id, Plan.active.is_(True)).order_by(Plan.sort_order, Plan.duration_days)
+    ).all()
+    return {"items": [ser_plan(p) for p in rows]}
+
+
+class ConsoleMemberIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    phone: str = Field(..., min_length=8, max_length=32)
+    gender: Literal["female", "male", "other"] | None = None
+    plan_id: str | None = Field(None, description="Optional gym plan to assign right away")
+    custom_days: int | None = Field(None, ge=1, le=730, description="Optional custom active plan length in days (if no plan_id)")
+    notes: str | None = Field(None, max_length=500)
+
+
+@router.post("/gyms/{id}/members", status_code=201, summary="Add a member to a gym (console)",
+             description="Adds a member (and optional active membership) to any gym from the console. "
+                         "409 MEMBER_EXISTS if this phone is already a member here.")
+def console_add_member(id: str, body: ConsoleMemberIn, admin: User = Depends(platform_admin), db: Session = Depends(get_db)):
+    from datetime import timedelta as _td
+    from app.models import Plan
+    from app.services.core import (
+        create_membership, get_or_create_user, next_member_code, ser_member_basic, ser_membership,
+    )
+    from app.services.rules import membership_due
+    from app.utils import dstr, today_in
+
+    g = db.get(Gym, id)
+    if not g:
+        raise ApiError(404, "NOT_FOUND", "That gym wasn’t found.")
+    phone = normalize_phone(body.phone)
+    user, _ = get_or_create_user(db, phone, body.name.strip())
+    existing = db.scalar(select(GymMember).where(GymMember.gym_id == g.id, GymMember.user_id == user.id))
+    if existing:
+        raise ApiError(409, "MEMBER_EXISTS", f"{existing.display_name} is already a member of {g.name}.",
+                       {"member_id": existing.id, "name": existing.display_name})
+    if user.first_login_at is None and body.gender is not None:
+        user.gender = body.gender
+    today = today_in(g.timezone)
+    member = GymMember(
+        gym_id=g.id, user_id=user.id, member_code=next_member_code(db, g.id),
+        display_name=body.name.strip(), source="manual", notes=(body.notes or "").strip() or None,
+        status="active", joined_on=today,
+    )
+    db.add(member)
+    db.flush()
+    audit(db, g.id, admin.id, "member.create", "member", member.id,
+          f"Added member {member.display_name} (by DUMBBEL support)")
+
+    ms = None
+    if body.plan_id:
+        plan = db.get(Plan, body.plan_id)
+        if not plan or plan.gym_id != g.id:
+            raise validation({"plan_id": "Pick a plan from this gym."})
+        ms = create_membership(db, g, admin.id, member, plan=plan, start=today)
+        audit(db, g.id, admin.id, "membership.assign", "membership", ms.id,
+              f"Assigned {ms.plan_name} to {member.display_name} ({dstr(ms.start_date)} → {dstr(ms.end_date)}) (by DUMBBEL support)")
+    elif body.custom_days:
+        end = today + _td(days=body.custom_days - 1)
+        ms = create_membership(db, g, admin.id, member, plan=None, start=today, end=end,
+                               plan_name=f"{body.custom_days}-day pass", price_paise=0)
+        audit(db, g.id, admin.id, "membership.assign", "membership", ms.id,
+              f"Assigned {ms.plan_name} to {member.display_name} ({dstr(ms.start_date)} → {dstr(ms.end_date)}) (by DUMBBEL support)")
+
+    db.commit()
+    return {
+        "member": ser_member_basic(member, user),
+        "membership": ser_membership(ms, g, db, can_pay=True, due=membership_due(db, ms)) if ms else None,
+    }
+
+
 class DemoIn(BaseModel):
     members: int = Field(80, ge=10, le=300, description="How many demo members to add")
 
